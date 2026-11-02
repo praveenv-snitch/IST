@@ -6,35 +6,95 @@ on:
   workflow_dispatch:            # "Run workflow" button in the Actions tab
   push:
     branches: [main]
-    paths: ["ist_engine.py", "worker/**", ".github/workflows/refresh.yml"]
+    paths: ["ist_engine.py", "requirements.txt", "worker/**", ".github/workflows/refresh.yml"]
 
 concurrency:
   group: ist-refresh
   cancel-in-progress: false
 
+env:
+  SNOW_ACCOUNT: ${{ secrets.SNOW_ACCOUNT }}
+  SNOW_USER: ${{ secrets.SNOW_USER }}
+  SNOW_PRIVATE_KEY: ${{ secrets.SNOW_PRIVATE_KEY }}
+  SNOW_KEY_PASSPHRASE: ${{ secrets.SNOW_KEY_PASSPHRASE }}
+  SNOW_ROLE: ${{ secrets.SNOW_ROLE }}
+  SNOW_WH: ${{ secrets.SNOW_WH }}
+  CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+  CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+  CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+
 jobs:
+  # Checks EVERY secret up front and lists all problems in one go.
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -q cryptography
+      - name: Check secrets, token, KV namespace, Snowflake key
+        shell: python
+        run: |
+          import os, json, base64, urllib.request, urllib.error, re
+          E = os.environ.get
+          errs = []
+          def api(path):
+              req = urllib.request.Request("https://api.cloudflare.com/client/v4" + path,
+                                           headers={"Authorization": "Bearer " + E("CF_API_TOKEN", "").strip()})
+              try:
+                  return json.load(urllib.request.urlopen(req, timeout=30))
+              except urllib.error.HTTPError as e:
+                  try: return json.load(e)
+                  except Exception: return {"success": False, "errors": [{"message": "HTTP %s" % e.code}]}
+              except Exception as e:
+                  return {"success": False, "errors": [{"message": str(e)}]}
+
+          acc, tok, ns = (E("CF_ACCOUNT_ID") or "").strip(), (E("CF_API_TOKEN") or "").strip(), (E("CF_KV_NAMESPACE_ID") or "").strip()
+          if not tok: errs.append("Secret CF_API_TOKEN is missing")
+          if not re.fullmatch(r"[0-9a-f]{32}", acc): errs.append("Secret CF_ACCOUNT_ID must be the 32-char hex id (dashboard URL), got %r" % (acc[:6] + "..." if acc else "nothing"))
+          if not re.fullmatch(r"[0-9a-f]{32}", ns):  errs.append("Secret CF_KV_NAMESPACE_ID must be the 32-char hex KV namespace id (Storage & Databases > KV > IST)")
+          if tok and acc and not errs:
+              v = api("/user/tokens/verify")
+              if not v.get("success"): v = api("/accounts/%s/tokens/verify" % acc)
+              print("Cloudflare token:", "OK" if v.get("success") else "FAILED")
+              if not v.get("success"): errs.append("CF_API_TOKEN rejected: %s" % v.get("errors"))
+              else:
+                  k = api("/accounts/%s/storage/kv/namespaces/%s" % (acc, ns))
+                  print("KV namespace:", k.get("result", {}).get("title") if k.get("success") else "NOT FOUND")
+                  if not k.get("success"):
+                      errs.append("KV namespace %s not found in this account / token lacks 'Workers KV Storage: Edit': %s" % (ns, k.get("errors")))
+
+          user, key = (E("SNOW_USER") or "").strip(), E("SNOW_PRIVATE_KEY") or ""
+          if not user: errs.append("Secret SNOW_USER is missing")
+          if not key.strip(): errs.append("Secret SNOW_PRIVATE_KEY is missing")
+          else:
+              from cryptography.hazmat.primitives import serialization
+              try:
+                  pem = key.encode() if "-----BEGIN" in key else base64.b64decode(key)
+                  pw = E("SNOW_KEY_PASSPHRASE") or None
+                  serialization.load_pem_private_key(pem, password=pw.encode() if pw else None)
+                  print("Snowflake private key: OK")
+              except TypeError as e:
+                  errs.append("SNOW_PRIVATE_KEY: passphrase problem (%s) - set/clear SNOW_KEY_PASSPHRASE" % e)
+              except Exception as e:
+                  errs.append("SNOW_PRIVATE_KEY is not a valid PEM private key (paste the whole file incl. BEGIN/END lines): %s" % e)
+
+          for e in errs: print("::error::" + e)
+          if errs: raise SystemExit("%d problem(s) - fix the secrets above and re-run" % len(errs))
+          print("All checks passed")
+
   deploy-worker:                # push / manual run: (re)deploy the Worker (idempotent); skipped on the daily cron
+    needs: [preflight]
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
-      - name: Pre-flight checks
-        env:
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      - name: Fill KV namespace id from secret
         run: |
-          fail=0
-          [ -n "$CF_API_TOKEN" ]  || { echo "::error::Secret CF_API_TOKEN is empty / missing"; fail=1; }
-          [ -n "$CF_ACCOUNT_ID" ] || { echo "::error::Secret CF_ACCOUNT_ID is empty / missing"; fail=1; }
-          echo "$CF_ACCOUNT_ID" | grep -Eq '^[0-9a-f]{32}$' || { echo "::error::CF_ACCOUNT_ID must be the 32-char hex id (from the dashboard URL), not the email/account name"; fail=1; }
-          if grep -q 'PASTE_KV_NAMESPACE_ID_HERE' worker/wrangler.toml; then echo "::error::worker/wrangler.toml still has the placeholder KV id - paste your KV Namespace ID"; fail=1; fi
-          # token check (user-owned tokens verify on /user, account-owned tokens on /accounts/<id>) - informational only
-          v=$(curl -s -H "Authorization: Bearer $CF_API_TOKEN" https://api.cloudflare.com/client/v4/user/tokens/verify)
-          echo "$v" | grep -q '"success":true' || v=$(curl -s -H "Authorization: Bearer $CF_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/tokens/verify")
-          echo "$v" | grep -q '"success":true' && echo "Token OK" || echo "::warning::Token verify did not succeed: $(echo "$v" | head -c 300)"
-          exit $fail
+          id="${CF_KV_NAMESPACE_ID//[[:space:]]/}"
+          sed -i -E "s/__KV_NAMESPACE_ID__|PASTE_KV_NAMESPACE_ID_HERE/$id/" worker/wrangler.toml
+          grep -A2 kv_namespaces worker/wrangler.toml
       - name: Deploy Worker
         working-directory: worker
         env:
@@ -43,8 +103,8 @@ jobs:
         run: npx -y wrangler@4 deploy
 
   refresh-data:
-    needs: [deploy-worker]
-    if: always() && needs.deploy-worker.result != 'failure'
+    needs: [preflight, deploy-worker]
+    if: always() && needs.preflight.result == 'success' && needs.deploy-worker.result != 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -53,14 +113,4 @@ jobs:
         with: { python-version: "3.11", cache: pip }
       - run: pip install -r requirements.txt
       - name: Build + publish to Workers KV
-        env:
-          SNOW_ACCOUNT: ${{ secrets.SNOW_ACCOUNT }}
-          SNOW_USER: ${{ secrets.SNOW_USER }}
-          SNOW_PRIVATE_KEY: ${{ secrets.SNOW_PRIVATE_KEY }}
-          SNOW_KEY_PASSPHRASE: ${{ secrets.SNOW_KEY_PASSPHRASE }}
-          SNOW_ROLE: ${{ secrets.SNOW_ROLE }}
-          SNOW_WH: ${{ secrets.SNOW_WH }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
         run: python ist_engine.py
