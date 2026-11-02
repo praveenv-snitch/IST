@@ -1,0 +1,13 @@
+name = "istengine"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# KV namespace that ist_engine.py writes the HTML into.
+# Paste the id printed by:  npx wrangler kv namespace create IST
+[[kv_namespaces]]
+binding = "IST"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
+
+# Custom domain (optional) - the zone must be on your Cloudflare account. Uncomment to use:
+# routes = [{ pattern = "istengine.snitch-offline.com", custom_domain = true }]
