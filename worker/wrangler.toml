@@ -4,10 +4,11 @@ compatibility_date = "2026-11-01"
 workers_dev = true
 
 # KV namespace that ist_engine.py writes the HTML into.
-# Paste the id printed by:  npx wrangler kv namespace create IST
+# Leave __KV_NAMESPACE_ID__ as is: the GitHub workflow fills it from the CF_KV_NAMESPACE_ID secret.
+# (Deploying by hand with `npx wrangler deploy`? Replace it with your KV namespace id first.)
 [[kv_namespaces]]
 binding = "IST"
-id = "PASTE_KV_NAMESPACE_ID_HERE"
+id = "__KV_NAMESPACE_ID__"
 
 # Custom domain (optional) - the zone must be on your Cloudflare account. Uncomment to use:
 # routes = [{ pattern = "istengine.snitch-offline.com", custom_domain = true }]
