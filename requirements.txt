@@ -1,0 +1,5 @@
+pandas
+pytz
+requests
+cryptography
+snowflake-connector-python[pandas]

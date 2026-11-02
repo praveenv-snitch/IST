@@ -1,0 +1,7 @@
+index.html
+*.p8
+*.pem
+.env
+__pycache__/
+worker/node_modules/
+worker/.wrangler/
