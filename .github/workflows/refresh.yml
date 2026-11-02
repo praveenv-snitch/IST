@@ -1,0 +1,48 @@
+name: IST Engine refresh
+
+on:
+  schedule:
+    - cron: "30 2 * * *"        # 08:00 IST daily (cron is UTC). Add more lines for more refreshes.
+  workflow_dispatch:            # "Run workflow" button in the Actions tab
+  push:
+    branches: [main]
+    paths: ["ist_engine.py", "worker/**", ".github/workflows/refresh.yml"]
+
+concurrency:
+  group: ist-refresh
+  cancel-in-progress: false
+
+jobs:
+  deploy-worker:                # push / manual run: (re)deploy the Worker (idempotent); skipped on the daily cron
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID }}
+          workingDirectory: worker
+
+  refresh-data:
+    needs: [deploy-worker]
+    if: always() && needs.deploy-worker.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip }
+      - run: pip install -r requirements.txt
+      - name: Build + publish to Workers KV
+        env:
+          SNOW_ACCOUNT: ${{ secrets.SNOW_ACCOUNT }}
+          SNOW_USER: ${{ secrets.SNOW_USER }}
+          SNOW_PRIVATE_KEY: ${{ secrets.SNOW_PRIVATE_KEY }}
+          SNOW_KEY_PASSPHRASE: ${{ secrets.SNOW_KEY_PASSPHRASE }}
+          SNOW_ROLE: ${{ secrets.SNOW_ROLE }}
+          SNOW_WH: ${{ secrets.SNOW_WH }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+        run: python ist_engine.py
