@@ -104,6 +104,28 @@ inward AS (                 -- last inward per SKU/store (B2B SKU has a size suf
            MAX(INWARDED_DATE) LAST_INW
     FROM SNITCH_DB.MAPLEMONK.B2B_JOURNEY WHERE INWARDED_DATE IS NOT NULL GROUP BY 1,2
 ),
+-- inward fallback (B2B_JOURNEY only holds ~60 days): the day the store first had stock of the style
+-- -> take FIRST_ORDER_DATE on that day's row; if blank, that first-stock date itself
+first_inv AS (
+    SELECT UPPER(SKU_GROUP) SKU_GROUP, BRANCH_CODE::INT BC, MIN(DATE) FIRST_INV_DT
+    FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER_DAILY_REPORT_1
+    WHERE INVENTORY > 0 AND BRANCH_CODE NOT IN ({EXCL_BRANCHES})
+    GROUP BY 1,2
+),
+first_order AS (
+    SELECT f.SKU_GROUP, f.BC, f.FIRST_INV_DT, MIN(d.FIRST_ORDER_DATE) FIRST_ORDER_DT
+    FROM first_inv f
+    JOIN SNITCH_DB.MAPLEMONK.OFFLINE_MASTER_DAILY_REPORT_1 d
+      ON UPPER(d.SKU_GROUP)=f.SKU_GROUP AND d.BRANCH_CODE::INT=f.BC AND d.DATE=f.FIRST_INV_DT
+    GROUP BY 1,2,3
+),
+last_sale AS (              -- most recent offline sale per SKU/store (any window can be derived)
+    SELECT UPPER(SKU_GROUP) SKU_GROUP, BRANCH_CODE::INT BC, MAX(ORDER_DATE) LAST_SALE
+    FROM SNITCH_DB.MAPLEMONK.STORE_FACT_ITEMS_OFFLINE
+    WHERE COALESCE(DOC_PREFIX,'') NOT IN ('OMS','QCOM')
+      AND MARKETPLACE_MAPPED NOT IN ({EXCL_MARKETPLACES})
+    GROUP BY 1,2
+),
 s90 AS (                    -- offline sales qty, last 90 days
     SELECT UPPER(SKU_GROUP) SKU_GROUP, BRANCH_CODE::INT BC,
            SUM(COALESCE(TRY_TO_NUMBER(TO_VARCHAR(SUBORDER_QUANTITY)),1)) L90
@@ -154,11 +176,41 @@ SELECT
         COALESCE(om.INVENTORY,0)+COALESCE(om.TOTAL_SALES,0)) AS STR_DEN,
     IFF(COALESCE(oi.OPEN_INV,0)>0, COALESCE(om.SALES_LAST_30_DAYS,0),
         COALESCE(om.TOTAL_SALES,0))                       AS STR_NUM,
-    DATEDIFF(DAY, i.LAST_INW, CURRENT_DATE())             AS INW_DAYS
+    DATEDIFF(DAY, COALESCE(i.LAST_INW, fo.FIRST_ORDER_DT, fo.FIRST_INV_DT), CURRENT_DATE()) AS INW_DAYS,
+    CASE WHEN i.LAST_INW IS NOT NULL THEN 0 WHEN fo.FIRST_ORDER_DT IS NOT NULL THEN 1
+         WHEN fo.FIRST_INV_DT IS NOT NULL THEN 2 ELSE -1 END AS INW_SRC,
+    DATEDIFF(DAY, ls.LAST_SALE, CURRENT_DATE())           AS LAST_SALE_DAYS
 FROM om
 LEFT JOIN opening_inv oi ON oi.SKU_GROUP=om.s AND oi.BC=om.BRANCH_CODE::INT
 LEFT JOIN inward i       ON i.SKU_GROUP=om.s AND i.STORE=UPPER(TRIM(om.MARKETPLACE_MAPPED))
+LEFT JOIN first_order fo ON fo.SKU_GROUP=om.s AND fo.BC=om.BRANCH_CODE::INT
+LEFT JOIN last_sale ls   ON ls.SKU_GROUP=om.s AND ls.BC=om.BRANCH_CODE::INT
 LEFT JOIN s90            ON s90.SKU_GROUP=om.s AND s90.BC=om.BRANCH_CODE::INT
+"""
+
+# Size-level offline sales, last 30 days (for size STR in receiver ranking)
+SIZE_SQL = f"""
+SELECT BRANCH_CODE::INT BC, UPPER(SKU_GROUP) SKU, UPPER(REGEXP_SUBSTR(SKU,'[^-]+$')) SZ,
+       SUM(COALESCE(TRY_TO_NUMBER(TO_VARCHAR(SUBORDER_QUANTITY)),1)) QTY
+FROM SNITCH_DB.MAPLEMONK.STORE_FACT_ITEMS_OFFLINE
+WHERE ORDER_DATE >= DATEADD(DAY,-30,CURRENT_DATE())
+  AND COALESCE(DOC_PREFIX,'') NOT IN ('OMS','QCOM')
+  AND MARKETPLACE_MAPPED NOT IN ({EXCL_MARKETPLACES})
+GROUP BY 1,2,3
+"""
+
+# Store fill rate = apparel inventory (same exclusions as the IST base) / base stock (GS_SHEET3)
+FILL_SQL = f"""
+WITH inv AS (SELECT BRANCH_CODE::INT BC, SUM(COALESCE(INVENTORY,0)) INV
+             FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER
+             WHERE BRANCH_CODE NOT IN ({EXCL_BRANCHES})
+               AND UPPER(COALESCE(NEW_CATEGORY,'')) NOT IN ('ACCESSORIES','BAGS','BELTS','LUGGAGE','PERFUMES','SHOES','SUNGLASSES')
+               AND UPPER(SKU_GROUP) NOT LIKE 'CB%' AND UPPER(SKU_GROUP) NOT LIKE 'NT%'
+               AND UPPER(SKU_GROUP) NOT LIKE 'N0%' AND UPPER(SKU_GROUP) NOT ILIKE '%HANGER%'
+             GROUP BY 1),
+     bs  AS (SELECT TRY_TO_NUMBER(STORE_CODE) BC, MAX(TRY_TO_NUMBER(TO_VARCHAR(BASE_STOCK))) BASE_STOCK
+             FROM SNITCH_DB.MAPLEMONK.GS_SHEET3 GROUP BY 1)
+SELECT inv.BC, inv.INV, bs.BASE_STOCK FROM inv LEFT JOIN bs ON bs.BC = inv.BC
 """
 
 STORE_SQL = f"""
@@ -225,6 +277,7 @@ try:
         cur.execute(sql)
         return cur.fetch_pandas_all()
     df_base, df_store, df_wh = q(BASE_SQL), q(STORE_SQL), q(WH_SQL)
+    df_size, df_fill = q(SIZE_SQL), q(FILL_SQL)
 finally:
     ctx.close()
 EXCL_CATS = {'ACCESSORIES','BAGS','BELTS','LUGGAGE','PERFUMES','SHOES','SUNGLASSES'}
@@ -241,8 +294,13 @@ def _i(v):
 
 df_store = df_store[df_store["BC"].isin(df_base["BC"].unique())].sort_values("BC").reset_index(drop=True)
 st_idx = {int(b): i for i, b in enumerate(df_store["BC"])}
+fill = {}                      # BC -> fill rate % (apparel inventory / base stock); missing = unknown
+for r in df_fill.itertuples():
+    inv, base = float(r.INV or 0), float(r.BASE_STOCK) if r.BASE_STOCK is not None and not pd.isna(r.BASE_STOCK) else 0
+    if base > 0:
+        fill[int(r.BC)] = int(round(inv * 100 / base))
 stores = [[_i(r.BC), _s(r.STORE_NAME), _s(r.CITY_CLUSTER) or ("BC%d" % r.BC), _i(r.CITY_STORES),
-           _s(r.STATE_CLUSTER) or "UNMAPPED", _s(r.ZONE) or "UNMAPPED", _i(r.PINCODE)]
+           _s(r.STATE_CLUSTER) or "UNMAPPED", _s(r.ZONE) or "UNMAPPED", _i(r.PINCODE), fill.get(int(r.BC), -1)]
           for r in df_store.itertuples()]
 
 wh = {r.SKU: r for r in df_wh.itertuples()}
@@ -261,14 +319,28 @@ for s in sku_list:
 
 U = ["U_XS", "U_S", "U_M", "U_L", "U_XL", "U_XXL", "U_3XL", "U_4XL", "U_5XL", "U_6XL"]
 P = [u.replace("U_", "P_") for u in U]
-rows = []   # [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays(-1 = never), shelf(0 = same as u)]
+# size label -> slot 0..9 (alpha and numeric share slots, same as the units columns)
+SZ_SLOT = {"XS": 0, "S": 1, "M": 2, "L": 3, "XL": 4, "XXL": 5, "2XL": 5, "3XL": 6, "4XL": 7, "5XL": 8, "6XL": 9,
+           "28": 0, "30": 1, "32": 2, "34": 3, "36": 4, "38": 5, "40": 6, "42": 7, "44": 8, "46": 9}
+size_sales = {}
+for r in df_size.itertuples():
+    slot = SZ_SLOT.get(_s(r.SZ))
+    if slot is None:
+        continue
+    a = size_sales.setdefault((int(r.BC), r.SKU), [0] * 10)
+    a[slot] += _i(r.QTY)
+def _days(v): return -1 if v is None or pd.isna(v) else max(0, _i(v))   # -1 = unknown / never
+rows = []   # [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf(0 = same as u),
+            #  lastSaleDays, inwSrc(0 B2B,1 first order,2 first stock,-1 none), sizeSales30(0 = none)]
 for r in df_base.itertuples(index=False):
     d = r._asdict()
     u, p = [_i(d[c]) for c in U], [_i(d[c]) for c in P]
     rows.append([st_idx[int(d["BC"])], sku_idx[d["SKU"]], *u,
                  _i(d["L30"]), _i(d["L90"]), _i((d["ROS"] or 0) * 1000), _i(d["STR_NUM"]),
-                 _i(d["STR_DEN"]), -1 if pd.isna(d["INW_DAYS"]) else _i(d["INW_DAYS"]),
-                 0 if p == u else p])          # sparse: only rows with JIT carry a shelf array
+                 _i(d["STR_DEN"]), _days(d["INW_DAYS"]),
+                 0 if p == u else p,           # sparse: only rows with JIT carry a shelf array
+                 _days(d["LAST_SALE_DAYS"]), _i(d["INW_SRC"]),
+                 size_sales.get((int(d["BC"]), d["SKU"]), 0)])
 
 payload = {"stores": stores, "skus": skus, "cats": cats, "rows": rows,
            "built": datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")}
@@ -281,29 +353,39 @@ HTML = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Snitch IST Engine</title>
 <style>
-:root{--bg:#f5f6f8;--card:#fff;--ink:#1d2433;--mute:#6b7385;--line:#e3e6ec;--acc:#111827;--good:#0f9d58;--warn:#e37400;--bad:#d93025;--chip:#eef1f6}
+:root{--bg:#f5f6f8;--card:#fff;--ink:#1d2433;--mute:#6b7385;--line:#e3e6ec;--acc:#111827;--chip:#eef1f6;--pri:#2563eb}
 *{box-sizing:border-box}body{margin:0;font:13px/1.4 -apple-system,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink)}
 header{display:flex;align-items:center;gap:16px;padding:12px 20px;background:var(--acc);color:#fff;position:sticky;top:0;z-index:5}
 header h1{font-size:16px;margin:0}header .sub{color:#aab;font-size:12px}header .sp{flex:1}
 .btn{border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 12px;border-radius:8px;cursor:pointer;font-weight:600}
-.btn.pri{background:#2563eb;color:#fff;border-color:#2563eb}.btn:hover{filter:brightness(.96)}
-.wrap{display:grid;grid-template-columns:330px 1fr;gap:14px;padding:14px 20px}
-aside{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;height:calc(100vh - 82px);overflow:auto;position:sticky;top:66px}
-.sec{border-bottom:1px solid var(--line);padding:10px 2px}.sec:last-child{border:0}
-.sec h3{margin:0 0 8px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute)}
+.btn.pri{background:var(--pri);color:#fff;border-color:var(--pri)}.btn:hover{filter:brightness(.96)}.btn.full{width:100%}
+.wrap{display:grid;grid-template-columns:340px 1fr;gap:14px;padding:14px 20px}
+aside{height:calc(100vh - 82px);overflow:auto;position:sticky;top:66px;display:flex;flex-direction:column;gap:10px;padding-right:2px}
+details.cd{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:0 12px}
+details.cd>summary{list-style:none;cursor:pointer;padding:10px 0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);font-weight:700;display:flex;justify-content:space-between}
+details.cd>summary::-webkit-details-marker{display:none}
+details.cd>summary::after{content:"▾";font-size:12px}details.cd:not([open])>summary::after{content:"▸"}
+details.cd>.bd{padding:0 0 12px}
 .seg{display:flex;background:var(--chip);border-radius:9px;padding:3px;gap:3px}
 .seg button{flex:1;border:0;background:none;padding:7px 4px;border-radius:7px;cursor:pointer;font-weight:600;color:var(--mute);font-size:12px}
 .seg button.on{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.12)}
+header .seg{background:#1f2937;width:240px}header .seg button{color:#9ca3af}header .seg button.on{background:#fff;color:var(--ink)}
 label.ck{display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer}
-.tri{display:flex;justify-content:space-between;align-items:center;padding:3px 0}
-.tri select,.num input,select.full,input.full{border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px;background:#fff}
-.num{display:flex;align-items:center;gap:7px;padding:3px 0}.num span{flex:1;text-align:left}.num input[type=number]{width:64px;flex:none}.num input[type=checkbox]{margin:0;flex:none}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0}
+.row select,.row input[type=number],input.full,textarea.full{border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px;background:#fff;font-family:inherit}
+.row input[type=number]{width:70px}
+input.full,textarea.full{width:100%;margin-top:4px}textarea.full{resize:vertical}
+.num{display:flex;align-items:center;gap:7px;padding:3px 0}.num span{flex:1}.num input[type=number]{width:64px;border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px}
 .ms{border:1px solid var(--line);border-radius:8px;max-height:130px;overflow:auto;padding:4px 6px;margin-top:4px}
-.ms label{display:flex;gap:6px;align-items:center;padding:1px 0;font-size:12px}
+.ms label{display:flex;gap:6px;align-items:center;padding:1px 0;font-size:12px}.ms label.hid{display:none}
 .msh{display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-weight:600}
-.msh a{font-size:11px;color:#2563eb;cursor:pointer;font-weight:400;margin-left:6px}
+.msh a{font-size:11px;color:var(--pri);cursor:pointer;font-weight:400;margin-left:6px}
+.sub2{font-size:11px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em;margin:8px 0 2px;font-weight:700}
 .tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--chip)}
-.s1{background:#fde7e9;color:#a50e0e}.s2{background:#fef3e0;color:#9a5300}.s3{background:#e6f4ea;color:#0d652d}.s4{background:#e8f0fe;color:#174ea6}
+.s1{background:#fde7e9;color:#a50e0e}.s2{background:#fef3e0;color:#9a5300}.s3{background:#e6f4ea;color:#0d652d}.s4{background:#e8f0fe;color:#174ea6}.s5{background:#f3e8ff;color:#6b21a8}
+.p1{background:#fff7ed;color:#9a3412}.p2{background:#ecfeff;color:#155e75}
+[data-tip]{cursor:help}[data-tip] .i{color:var(--mute);font-size:11px;margin-left:3px}
+#tip{position:fixed;z-index:50;max-width:320px;background:#111827;color:#f9fafb;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.45;pointer-events:none;display:none;box-shadow:0 6px 20px rgba(0,0,0,.25)}
 main{min-width:0}
 .kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
@@ -318,20 +400,20 @@ table{border-collapse:collapse;width:100%;font-size:12px}
 th,td{padding:6px 9px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 th{position:sticky;top:0;background:#fafbfc;cursor:pointer;font-size:11px;text-transform:uppercase;color:var(--mute);letter-spacing:.03em}
 td.n,th.n{text-align:right}tr:hover td{background:#fafcff}
-.foot{padding:8px 12px;color:var(--mute);font-size:12px;display:flex;gap:10px;align-items:center}
-pre.sql{margin:0;padding:14px;font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;background:#0f172a;color:#e2e8f0;border-radius:0 0 12px 12px;max-height:calc(100vh - 290px);overflow:auto}
+.foot{padding:8px 12px;color:var(--mute);font-size:12px}
 .rf{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line);background:#fafbfc}
 .rf label{display:flex;flex-direction:column;font-size:10px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);gap:2px}
-.rf select{border:1px solid var(--line);border-radius:6px;padding:5px 6px;font-size:12px;max-width:210px;background:#fff;color:var(--ink)}
-.rf select.act{border-color:#2563eb;background:#eff6ff}.rf .clr{align-self:flex-end}
-.note{color:var(--mute);font-size:11px;margin-top:4px}
+.rf select{border:1px solid var(--line);border-radius:6px;padding:5px 6px;font-size:12px;max-width:200px;background:#fff;color:var(--ink)}
+.rf select.act{border-color:var(--pri);background:#eff6ff}.rf .clr{align-self:flex-end}
+.note{color:var(--mute);font-size:11px;margin-top:4px}.warn{color:#b45309;font-weight:600}
 .busy{opacity:.5;pointer-events:none}
-.s5{background:#f3e8ff;color:#6b21a8}
-header .seg{background:#1f2937;width:240px}header .seg button{color:#9ca3af}header .seg button.on{background:#fff;color:var(--ink)}
-input.full,textarea.full{width:100%;margin-top:4px;font-family:inherit}textarea.full{resize:vertical}
-.ms label.hid{display:none}
 .empty{padding:40px 20px;text-align:center;color:var(--mute)}
+.doc{padding:16px 20px;max-height:calc(100vh - 290px);overflow:auto;line-height:1.6}
+.doc h4{margin:18px 0 6px;font-size:13px}.doc h4:first-child{margin-top:0}
+.doc table{margin:4px 0 10px;white-space:normal}.doc td,.doc th{white-space:normal;vertical-align:top}
+.doc ul{margin:4px 0 8px;padding-left:20px}.doc code{background:var(--chip);padding:1px 5px;border-radius:4px;font-size:12px}
 </style></head><body>
+<div id="tip"></div>
 <header><h1>Snitch IST Engine</h1>
 <div class="seg" id="page"><button data-v="auto" class="on">Auto IST</button><button data-v="custom">Custom IST</button></div>
 <span class="sub" id="built"></span><span class="sp"></span>
@@ -345,9 +427,10 @@ input.full,textarea.full{width:100%;margin-top:4px;font-family:inherit}textarea.
     <div class="rf" id="rf"></div>
     <div class="tabs" id="tabs">
       <button data-t="lines" class="on">Transfer lines</button>
-      <button data-t="lanes">Donor &rarr; Receiver</button>
-      <button data-t="scen">By scenario / group</button>
-      <button data-t="sql">Logic (SQL)</button>
+      <button data-t="lanes">Store pairs</button>
+      <button data-t="scen">By scenario</button>
+      <button data-t="ana">Analysis</button>
+      <button data-t="logic">Logic</button>
       <span class="sp"></span><input id="search" placeholder="Search SKU / store / category...">
     </div>
     <div id="view"></div>
@@ -357,60 +440,63 @@ input.full,textarea.full{width:100%;margin-top:4px;font-family:inherit}textarea.
 const D = __DATA__;
 const SZ = ["XS","S","M","L","XL","XXL","3XL","4XL","5XL","6XL"];
 const NUMSZ = ["28","30","32","34","36","38"];
-const SET2 = [2,4,6,6,4,2], SET1 = [1,2,3,3,2,1];          // ratio 1:2:3:3:2:1 per set
-const SCN = {1:"NRC cut consolidation",2:"Non-performing full set",3:"Cut-size to active seller",4:"NRC active seller rebalance",5:"Custom (forced)"};
-const ST = D.stores.map(s=>({bc:s[0],name:s[1],city:s[2],cityN:s[3],clu:s[4],zone:s[5],pin:s[6]}));
+const SET1 = [1,2,3,3,2,1,0,0,0,0], SETP = [0,0,0,0,0,0,1,1,1,1];   // 1 set = ratio 1:2:3:3:2:1 | plus: 1 each 3XL-6XL
+const SCN = {1:"NRC cut consolidation",2:"Dead full set",3:"Cut size to active seller",4:"NRC active seller rebalance",5:"Custom (forced)"};
+const SCN_TIP = {
+  1:"Broken size set, not selling, and the warehouse can't refill it (NRC). Its sizes go to stores where they complete a broken set.",
+  2:"Complete size set that hasn't sold for a long time. The set is moved to a store that sells the style.",
+  3:"Broken size set, not selling, but the warehouse CAN refill it. The leftover sizes go to stores that sell the style.",
+  4:"Broken + NRC but still selling in several stores of the group. The weaker half (by stock) sends sizes to the stronger half so they become full.",
+  5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped."};
+const PH = {1:"Fill cut",2:"Strengthen",3:"Fill cut + Strengthen"};
+const phOf = l=> l.q1===l.qty ? 1 : l.q1===0 ? 2 : 3;      // a merged row can hold both phases
+const ST = D.stores.map(s=>({bc:s[0],name:s[1],city:s[2],cityN:s[3],clu:s[4],zone:s[5],pin:s[6],fill:s[7]??-1}));
 const SK = D.skus.map(s=>({code:s[0],cat:s[1],plus:s[2],num:s[3],wh:[s[4],s[5],s[6],s[7]]}));
-// rows: [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays]
+// rows: [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf, lastSaleDays, inwSrc, sizeSales30]
 const R = D.rows.map(r=>({st:r[0],sk:r[1],u:r.slice(2,12),l30:r[12],l90:r[13],ros:r[14]/1000,
-  sn:r[15],sd:r[16],str:r[16]>0?r[15]/r[16]:0,inw:r[17],p:r[18]||r.slice(2,12)}));
-// u = store+JIT (cut/full status), p = on-shelf only (what a donor can physically send)
+  sn:r[15],sd:r[16],str:r[16]>0?r[15]/r[16]:0,inw:r[17],p:r[18]||r.slice(2,12),lsd:r[19]??-1,isrc:r[20]??-1,zs:r[21]||null}));
+// u = store+JIT (decides cut/full), p = on-shelf only (what a donor can physically send)
 R.forEach(r=>{ r.avail=r.u.reduce((a,b)=>a+b,0); r.shelf=r.p.reduce((a,b)=>a+b,0); });
-
 const STIDX = new Map(ST.map((s,i)=>[s.bc,i])), SKIDX = new Map(SK.map((s,i)=>[s.code,i]));
 const Z10 = Array(10).fill(0);
-// zero-stock row so a custom receiver without the SKU can still be filled
-const blankRow = (st,sk)=>({st,sk,u:Z10.slice(),p:Z10.slice(),l30:0,l90:0,ros:0,sn:0,sd:0,str:0,inw:-1,avail:0,shelf:0});
+const blankRow = (st,sk)=>({st,sk,u:Z10.slice(),p:Z10.slice(),l30:0,l90:0,ros:0,sn:0,sd:0,str:0,inw:-1,lsd:-1,isrc:-1,zs:null,avail:0,shelf:0,blank:true});
+const CITIES = [...new Set(ST.map(s=>s.city))].sort(), CLUS = [...new Set(ST.map(s=>s.clu))].sort();
 
-// ---------- state (one per page: Auto IST / Custom IST) ----------
+// ---------- state (one per page) ----------
 const mkState = page=>({
   page, type:"city", crossZone:false,
-  // custom: mode d1 = 1 donor -> many receivers, r1 = many donors -> 1 receiver; dnr/rcv = sets of BCs
   custom:{mode:"d1", dnr:new Set(), rcv:new Set(), q:{dnr:"",rcv:""}, skuTxt:"", skus:null, bad:[]},
+  dirty:false, ran:false,                                   // custom: run only on button
   scen:{1:true,2:true,3:true,4:true},
-  inwDays:60, remainderR1:true,
-  // tri-state filters: "any" | "yes" | "no"
+  win:30, win2:90, inwDays:60,                              // no-sale windows (S1/S3/S4, S2) + inward age
   f:{whCut:"any", cluCut:"any", ecoCut:"any", dnrCut:"any", rcvCut:"any", rcvFull:"any", nrc:"any"},
-  rcvStrRule:true, rcvNeedSales:true,
-  caps:{maxRcv:{on:false,v:5}, maxDnr:{on:false,v:5}, laneMin:{on:false,v:15},
+  rcvStrRule:true, rcvNeedSales:true, s3Full:false,
+  alloc:{n:3, repeat:true, strengthen:true, fillMax:115},
+  caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, styleMin:{on:false,v:3},
         lineMin:{on:false,v:1}, lineMax:{on:false,v:10}, skuMax:{on:false,v:20}, rcvMaxUnits:{on:false,v:300}},
   cats:new Set(D.cats.map((_,i)=>i)), sizeType:"all",
-  dnrClu:null, rcvClu:null, dnrSt:null, rcvSt:null,   // null = all
-  rf:{scn:"",cat:"",grp:"",dnr:"",rcv:"",size:"",full:"",rank:""},   // results filters (subset output, no re-run)
+  geo:{dnrCity:null,dnrClu:null,dnrSt:null,rcvCity:null,rcvClu:null,rcvSt:null},   // null = all
+  rf:{scn:"",ph:"",cat:"",grp:"",dnr:"",rcv:"",size:"",rank:""},
   tab:"lines", q:"", sort:{col:"qty",dir:-1}
 });
 let SA = mkState("auto"), SC = mkState("custom"), S = SA;
 const csReady = ()=> S.custom.dnr.size>0 && S.custom.rcv.size>0;
-const CLUS = [...new Set(ST.map(s=>s.clu))].sort();
-const CITIES = [...new Set(ST.map(s=>s.city))].sort();
 
 // ---------- helpers ----------
 const sum = a=>a.reduce((x,y)=>x+y,0);
 const isCutU = (u,plus)=> plus
   ? (u[6]>0)+(u[7]>0)+(u[8]>0)+(u[9]>0) < 3
   : !(((u[1]>0)+(u[2]>0)+(u[3]>0)+(u[4]>0)) >= 3 && ((u[0]>0)+(u[1]>0)+(u[2]>0)+(u[3]>0)+(u[4]>0)+(u[5]>0)) >= 4);
-const whRepl = sk=> sk.wh[0]>=3 && sk.wh[1]>=4 && sk.wh[2]>=4 && sk.wh[3]>=3;   // WH can form a pivotal set
+const whRepl = sk=> sk.wh[0]>=3 && sk.wh[1]>=4 && sk.wh[2]>=4 && sk.wh[3]>=3;
 const triOk = (mode,val)=> mode==="any" || (mode==="yes")===!!val;
-const sizeCode = (sk,i)=> sk.code + "-" + (i<6 && sk.num ? NUMSZ[i] : SZ[i]);
-const groupKey = st=>{
-  let g = S.type==="city" ? st.city : S.type==="cluster" ? st.clu : "PAN INDIA";
-  return S.crossZone ? g : g + " | " + st.zone;
-};
-// pincode gap as a distance proxy; unknown pincode = neutral (ties fall through to STR / ROS)
+const noSale = (r,w)=> r.lsd<0 || r.lsd>=w;                  // no offline sale in the last w days (never sold = true)
+const sizeLblI = (sk,i)=> i<6 && sk.num ? NUMSZ[i] : SZ[i];
+const sizeCode = (sk,i)=> sk.code + "-" + sizeLblI(sk,i);
+const groupKey = st=>{ const g = S.type==="city" ? st.city : S.type==="cluster" ? st.clu : "PAN INDIA"; return S.crossZone ? g : g + " | " + st.zone; };
 const dist = (a,b)=>{ const x=ST[a.st].pin, y=ST[b.st].pin; return x&&y ? Math.abs(x-y) : 50000; };
 const fmt = n=>Number(n).toLocaleString("en-IN");
-
-// ecosystem cut: all stores + WH pivotal >= 5 sets (15/20/20/15)
+const pct = (a,b)=> b ? Math.round(a*100/b)+"%" : "-";
+const geoOk = (st,side)=>{ const g=S.geo; return (!g[side+"City"]||g[side+"City"].has(st.city)) && (!g[side+"Clu"]||g[side+"Clu"].has(st.clu)) && (!g[side+"St"]||g[side+"St"].has(st.bc)); };
 const ECO = (()=>{ const t = SK.map(()=>[0,0,0,0]);
   R.forEach(r=>{ for(let i=0;i<4;i++) t[r.sk][i]+=r.u[i+1]; });
   return SK.map((sk,i)=> !((t[i][0]+sk.wh[0])>=15 && (t[i][1]+sk.wh[1])>=20 && (t[i][2]+sk.wh[2])>=20 && (t[i][3]+sk.wh[3])>=15)); })();
@@ -419,16 +505,17 @@ const ECO = (()=>{ const t = SK.map(()=>[0,0,0,0]);
 // ENGINE
 // ============================================================
 function run(){
-  const CU = S.page==="custom", cs = S.custom;
-  if(CU && !csReady()) return [];
-  const forced = CU && !!cs.skus;           // SKUs entered -> plan them between the picked stores (S5)
-  const topN = CU ? Infinity : 3;           // custom: every picked receiver is eligible
-  const dnrCluOk = st=> CU || !S.dnrClu || S.dnrClu.has(st.clu) || S.dnrClu.has("city:"+st.city);
-  const rcvCluOk = st=> CU || !S.rcvClu || S.rcvClu.has(st.clu) || S.rcvClu.has("city:"+st.city);
-  const dnrStOk  = st=> CU ? cs.dnr.has(st.bc) : (!S.dnrSt || S.dnrSt.has(st.bc));
-  const rcvStOk  = st=> CU ? cs.rcv.has(st.bc) : (!S.rcvSt || S.rcvSt.has(st.bc));
+  const CU = S.page==="custom", cs = S.custom, A = S.alloc;
+  const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0};
+  const fi = k=> stats.fun[k]=(stats.fun[k]||0)+1;
+  const done = out=>{ out.stats=stats; return out; };
+  if(CU && !csReady()) return done([]);
+  const forced = CU && !!cs.skus;                 // SKUs entered -> plan them between the picked stores (S5)
+  const N = CU ? Infinity : A.n;                  // receivers per donor
+  const dnrStOk = st=> CU ? cs.dnr.has(st.bc) : geoOk(st,"dnr");
+  const rcvStOk = st=> CU ? cs.rcv.has(st.bc) : geoOk(st,"rcv");
 
-  // 1) pool rows by (group, sku) under category / size-type conditions
+  // 1) pool rows by (group, sku)
   const pools = new Map();
   for(const r of R){
     const sk = SK[r.sk], st = ST[r.st];
@@ -436,115 +523,141 @@ function run(){
     if(S.sizeType==="regular" && sk.plus) continue;
     if(S.sizeType==="plus" && !sk.plus) continue;
     if(CU){ if(!cs.dnr.has(st.bc) && !cs.rcv.has(st.bc)) continue; if(forced && !cs.skus.has(r.sk)) continue; }
-    else if(S.type==="city" && st.cityN < 2) continue;      // single-store city clusters not eligible
+    else if(S.type==="city" && st.cityN < 2) continue;        // single-store cities have nobody to swap with
     const g = CU ? "CUSTOM" : groupKey(st), k = g + "#" + r.sk;
     let p = pools.get(k); if(!p){ p={g, sk:r.sk, rows:[]}; pools.set(k,p); }
     p.rows.push(r);
   }
-  if(CU) for(const p of pools.values()){     // picked receivers that don't stock the SKU yet
+  if(CU) for(const p of pools.values()){           // picked receivers that don't stock the SKU yet
     if(!p.rows.some(r=> cs.dnr.has(ST[r.st].bc) && r.shelf>0)) continue;
     const have = new Set(p.rows.map(r=>r.st));
     cs.rcv.forEach(bc=>{ const i=STIDX.get(bc); if(i!==undefined && !have.has(i)) p.rows.push(blankRow(i,p.sk)); });
   }
 
   const lines = [];
-  const rcvLive = new Map();    // live receiver stock per (store,sku) so later donors see earlier fills
-  const liveU = r=>{ const k=r.st+"#"+r.sk; let v=rcvLive.get(k); if(!v){ v=r.u.slice(); rcvLive.set(k,v);} return v; };
+  const live = new Map();     // live receiver stock per (store,sku): later donors see earlier fills
+  const liveU = r=>{ const k=r.st+"#"+r.sk; let v=live.get(k); if(!v){ v=r.u.slice(); live.set(k,v);} return v; };
 
   for(const p of pools.values()){
-    if(p.rows.length < 2) continue;
-    const sk = SK[p.sk], plus = !!sk.plus, repl = whRepl(sk);
-    // group (cluster) cut: pivotal sizes summed across the group's stores
+    if(p.rows.length < 2){ stats.poolsSmall++; continue; }
+    const sk = SK[p.sk], plus = !!sk.plus, repl = whRepl(sk), SET = plus ? SETP : SET1;
     const gs=[0,0,0,0]; p.rows.forEach(r=>{ for(let i=0;i<4;i++) gs[i]+=r.u[i+1]; });
     const grpCut = !(gs[0]>=3 && gs[1]>=4 && gs[2]>=4 && gs[3]>=3);
     if(!triOk(S.f.whCut, !repl) || !triOk(S.f.cluCut, grpCut) || !triOk(S.f.ecoCut, ECO[p.sk])) continue;
-
-    p.rows.forEach(r=>{ r.cut = isCutU(r.u, plus); r.nrc = r.cut && !repl; });
-    // sales rank within pool (rank 1 = best seller never donates in S1-S3)
-    const bySales = p.rows.slice().sort((a,b)=> b.l30-a.l30 || b.ros-a.ros || b.avail-a.avail || ST[a.st].name.localeCompare(ST[b.st].name));
-    bySales.forEach((r,i)=> r.srank=i+1);
+    stats.pools++;
+    p.rows.forEach(r=>{ r.cut = isCutU(r.u, plus); r.nrc = r.cut && !repl; if(r.cut && !r.blank) stats.cutBefore++; });
+    p.rows.slice().sort((a,b)=> b.l30-a.l30 || b.ros-a.ros || b.avail-a.avail || ST[a.st].name.localeCompare(ST[b.st].name))
+      .forEach((r,i)=> r.srank=i+1);
     const netStr = sum(p.rows.map(r=>r.sn)) / (sum(p.rows.map(r=>r.sd)) || 1);
     const inwOk = r=> r.inw<0 || r.inw >= S.inwDays;
+    const dnrBase = r=> dnrStOk(ST[r.st]) && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc);
+    const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut);
+    const qualified = forced ? p.rows.filter(rcvBase)
+      : p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
 
-    const donorOk = r=> r.shelf>0 && inwOk(r) && dnrStOk(ST[r.st]) && dnrCluOk(ST[r.st])
-                       && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc);
-    const rcvBase = r=> rcvStOk(ST[r.st]) && rcvCluOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut);
-    const qualified = p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
-
-    const jobs = [];   // {scn, donor, receivers[]}
-    const rankRcv = (d,list)=> list.filter(r=>r!==d && r.st!==d.st).sort((a,b)=>
-        dist(d,a)-dist(d,b) || b.str-a.str || b.ros-a.ros || b.avail-a.avail).slice(0,topN);
-    if(forced){                               // S5: every picked donor with shelf stock sends to picked receivers
-      for(const d of p.rows) if(d.shelf>0 && dnrStOk(ST[d.st]) && triOk(S.f.dnrCut, d.cut) && triOk(S.f.nrc, d.nrc))
-        jobs.push({scn:5,d,rc:rankRcv(d,p.rows.filter(rcvBase))});
+    // 2) donors per scenario (each donor gets one scenario)
+    const jobs = [];
+    if(forced){
+      for(const d of p.rows) if(d.shelf>0 && dnrBase(d)){ fi("5_ok"); jobs.push({scn:5,d,pool:qualified}); }
     } else {
-    for(const d of p.rows){
-      if(!donorOk(d) || d.srank===1) continue;
-      if(S.scen[1] && d.cut && d.nrc && d.l30===0) jobs.push({scn:1,d,rc:rankRcv(d,qualified)});
-      else if(S.scen[2] && !d.cut && d.l30===0 && d.l90===0) jobs.push({scn:2,d,rc:rankRcv(d,qualified)});
-      else if(S.scen[3] && d.cut && !d.nrc && d.l30===0) jobs.push({scn:3,d,rc:rankRcv(d,qualified.filter(r=>!r.cut))});
-    }
-    // S4: NRC cut stores WITH sales: top 50% by stock receive, bottom 50% donate
-    if(S.scen[4]){
-      const pool4 = p.rows.filter(r=> r.cut && r.nrc && r.l30>0 && r.avail>0 && inwOk(r))
-        .sort((a,b)=> b.avail-a.avail || b.l30-a.l30 || ST[a.st].name.localeCompare(ST[b.st].name));
-      if(pool4.length>=2){
-        const half = Math.ceil(pool4.length*0.5);
-        const rc4 = pool4.slice(0,half).filter(rcvBase).slice(0,topN);
-        pool4.slice(half).filter(donorOk).forEach(d=> jobs.push({scn:4,d,rc:rc4.filter(r=>r.st!==d.st)}));
+      for(const d of p.rows){
+        if(d.blank) continue;
+        const s = S.scen[1] && d.cut && d.nrc && noSale(d,S.win) ? 1
+                : S.scen[2] && !d.cut && noSale(d,S.win2) ? 2
+                : S.scen[3] && d.cut && !d.nrc && noSale(d,S.win) ? 3 : 0;
+        if(!s) continue;
+        fi(s+"_cond"); if(!dnrBase(d)) continue;
+        fi(s+"_flt");  if(!(d.shelf>0)) continue;
+        fi(s+"_shelf"); if(!inwOk(d)) continue;
+        fi(s+"_inw");  if(d.srank===1) continue;
+        fi(s+"_ok");
+        jobs.push({scn:s, d, pool: s===3 && S.s3Full ? qualified.filter(r=>!r.cut) : qualified});
+      }
+      if(S.scen[4]){       // still-selling NRC cut stores: top half by stock receive, bottom half donate
+        const pool4 = p.rows.filter(r=> !r.blank && r.cut && r.nrc && !noSale(r,S.win) && r.avail>0 && inwOk(r))
+          .sort((a,b)=> b.avail-a.avail || b.l30-a.l30 || ST[a.st].name.localeCompare(ST[b.st].name));
+        if(pool4.length>=2){
+          const half = Math.ceil(pool4.length*0.5), rc4 = pool4.slice(0,half).filter(rcvBase);
+          pool4.slice(half).forEach(d=>{ fi("4_cond"); if(dnrBase(d)){ fi("4_flt"); if(d.shelf>0){ fi("4_shelf"); fi("4_inw"); fi("4_ok"); jobs.push({scn:4,d,pool:rc4}); } } });
+        }
       }
     }
-    }
+    if(!jobs.length) continue;
+    jobs.sort((a,b)=> a.scn-b.scn || b.d.shelf-a.d.shelf);
 
-    // allocation: R1 2 sets -> R2 2 sets -> R3 1 set -> remainder to R1 (PLUS: all to R1)
+    // 3) allocation
+    jobs.forEach(j=>{ j.left=j.d.p.slice(); j.used=[]; });
+    const give = (j,rc,i,q,ph)=>{ if(q<=0) return 0; j.left[i]-=q; liveU(rc)[i]+=q;
+      let k=j.used.indexOf(rc); if(k<0){ j.used.push(rc); k=j.used.length-1; }
+      lines.push({scn:j.scn,ph,g:p.g,sk:p.sk,i,qty:q,d:j.d,r:rc,rank:k+1}); return q; };
+    const zs = (r,i)=> r.zs ? r.zs[i] : 0;
+    const sizeStr = (r,idx)=>{ let s=0,c=0; const cur=liveU(r); idx.forEach(i=>{ s+=zs(r,i); c+=cur[i]; }); return s+c>0 ? s/(s+c) : 0; };
+    // ranking: 1) missing sizes this donor can fill  2) size STR of those sizes  3) distance | tie: style L30
+    const rank = (j,list,fillMode)=> list.map(r=>{ const cur=liveU(r), idx=[];
+        for(let i=0;i<10;i++) if(SET[i] && j.left[i]>0 && (!fillMode || cur[i]<SET[i])) idx.push(i);
+        return {r, n: fillMode?idx.length:0, s:sizeStr(r,idx), dd:dist(j.d,r)}; })
+      .filter(x=> !fillMode || x.n>0)
+      .sort((a,b)=> b.n-a.n || b.s-a.s || a.dd-b.dd || b.r.l30-a.r.l30).map(x=>x.r);
+    const other = (j,r)=> r!==j.d && r.st!==j.d.st;
+
+    // Phase 1 - fill cut: top each cut receiver up to 1 set with the sizes it is missing
     for(const j of jobs){
-      if(!j.rc.length) continue;
-      const left = j.d.p.slice();
-      const give = (rc,ri,qty,i)=>{ if(qty<=0) return; left[i]-=qty; liveU(rc)[i]+=qty;
-        lines.push({scn:j.scn,g:p.g,sk:p.sk,i,qty,d:j.d,r:rc,rank:ri+1}); };
-      if(plus){ const r1=j.rc[0]; for(let i=0;i<10;i++) give(r1,0,left[i],i); continue; }
-      j.rc.forEach((rc,ri)=>{ const tgt = ri<2 ? SET2 : SET1, cur = liveU(rc);
-        for(let i=0;i<6;i++) give(rc,ri,Math.min(Math.max(0,tgt[i]-cur[i]), left[i]), i); });
-      if(S.remainderR1) for(let i=0;i<6;i++) give(j.rc[0],0,left[i],i);
+      const cand = rank(j, j.pool.filter(r=> other(j,r) && isCutU(liveU(r),plus)), true).slice(0, N);
+      for(const rc of cand){ const cur=liveU(rc); for(let i=0;i<10;i++) if(SET[i]) give(j,rc,i, Math.min(Math.max(0,SET[i]-cur[i]), j.left[i]), 1); }
+    }
+    // Phase 2 - strengthen: +1 set per receiver per round, R1..RN, back to R1 until the donor runs out
+    if(A.strengthen) for(const j of jobs){
+      if(!sum(j.left)) continue;
+      const ok = r=> other(j,r) && !isCutU(liveU(r),plus) && (forced || (r.l30>0 && (ST[r.st].fill<0 || ST[r.st].fill < A.fillMax)));
+      const keep = j.used.filter(ok);
+      const fresh = rank(j, j.pool.filter(r=> ok(r) && !j.used.includes(r)), false).slice(0, Math.max(0, N - j.used.length));
+      const list = [...keep, ...fresh]; if(!list.length) continue;
+      const lvl = list.map(r=>{ const cur=liveU(r); let m=Infinity; for(let i=0;i<10;i++) if(SET[i]) m=Math.min(m, Math.floor(cur[i]/SET[i])); return m; });
+      const rounds = A.repeat ? 500 : 1;
+      for(let t=1; t<=rounds; t++){
+        list.forEach((rc,ri)=>{ const cur=liveU(rc);
+          for(let i=0;i<10;i++) if(SET[i]) give(j,rc,i, Math.min(Math.max(0,(lvl[ri]+t)*SET[i]-cur[i]), j.left[i]), 2); });
+        if(!j.left.some((v,i)=> v>0 && SET[i])) break;
+      }
     }
   }
 
   // merge duplicate (donor, receiver, sku, size) lines
   const mg = new Map();
-  for(const l of lines){ const k=[l.d.st,l.r.st,l.sk,l.i].join("|"); const m=mg.get(k); if(m) m.qty+=l.qty; else mg.set(k,{...l}); }
+  // (a route can get the same size in both phases: one upload row, q1 keeps the Fill-cut part)
+  for(const l of lines){ const k=[l.d.st,l.r.st,l.sk,l.i].join("|"); const m=mg.get(k), q1=l.ph===1?l.qty:0;
+    if(m){ m.qty+=l.qty; m.q1+=q1; m.ph=Math.min(m.ph,l.ph);} else mg.set(k,{...l,q1}); }
   let out = [...mg.values()];
 
   // ---------- constraints ----------
   const C = S.caps;
   if(C.lineMax.on) out.forEach(l=> l.qty=Math.min(l.qty, C.lineMax.v));
   if(C.lineMin.on) out = out.filter(l=> l.qty>=C.lineMin.v);
-  if(C.skuMax.on){                                   // max units of one SKU (all sizes) per receiver
-    const acc=new Map(); out.sort((a,b)=> a.rank-b.rank || b.qty-a.qty);
+  if(C.skuMax.on){
+    const acc=new Map(); out.sort((a,b)=> a.ph-b.ph || a.rank-b.rank || b.qty-a.qty);
     out.forEach(l=>{ const k=l.r.st+"|"+l.sk, u=acc.get(k)||0, q=Math.max(0,Math.min(l.qty,C.skuMax.v-u)); l.qty=q; acc.set(k,u+q); });
     out = out.filter(l=>l.qty>0);
   }
-  const laneTot = ()=>{ const t=new Map(); out.forEach(l=>{ const k=l.d.st+"|"+l.r.st; t.set(k,(t.get(k)||0)+l.qty); }); return t; };
-  if(C.laneMin.on){ const t=laneTot(); out = out.filter(l=> t.get(l.d.st+"|"+l.r.st) >= C.laneMin.v); }
-  const capLanes = (side, n)=>{       // keep top-n counterparties per store by lane qty
-    const t=laneTot(), by=new Map();
-    t.forEach((q,k)=>{ const [a,b]=k.split("|"), key = side==="d"?a:b; (by.get(key)||by.set(key,[]).get(key)).push([k,q]); });
-    const keep=new Set(); by.forEach(arr=> arr.sort((x,y)=>y[1]-x[1]).slice(0,n).forEach(x=>keep.add(x[0])));
+  const tot = keyf=>{ const t=new Map(); out.forEach(l=>{ const k=keyf(l); t.set(k,(t.get(k)||0)+l.qty); }); return t; };
+  if(C.styleMin.on){ const t=tot(l=>l.d.st+"|"+l.r.st+"|"+l.sk); out = out.filter(l=> t.get(l.d.st+"|"+l.r.st+"|"+l.sk) >= C.styleMin.v); }
+  if(C.laneMin.on){ const t=tot(l=>l.d.st+"|"+l.r.st); out = out.filter(l=> t.get(l.d.st+"|"+l.r.st) >= C.laneMin.v); }
+  if(C.maxDnr.on){
+    const t=tot(l=>l.d.st+"|"+l.r.st), by=new Map();
+    t.forEach((q,k)=>{ const r=k.split("|")[1]; (by.get(r)||by.set(r,[]).get(r)).push([k,q]); });
+    const keep=new Set(); by.forEach(arr=> arr.sort((x,y)=>y[1]-x[1]).slice(0,C.maxDnr.v).forEach(x=>keep.add(x[0])));
     out = out.filter(l=> keep.has(l.d.st+"|"+l.r.st));
-  };
-  if(C.maxRcv.on) capLanes("d", C.maxRcv.v);
-  if(C.maxDnr.on) capLanes("r", C.maxDnr.v);
+  }
   if(C.rcvMaxUnits.on){
-    const acc=new Map(); out.sort((a,b)=> a.rank-b.rank || b.qty-a.qty);
+    const acc=new Map(); out.sort((a,b)=> a.ph-b.ph || a.rank-b.rank || b.qty-a.qty);
     out.forEach(l=>{ const u=acc.get(l.r.st)||0, q=Math.max(0,Math.min(l.qty,C.rcvMaxUnits.v-u)); l.qty=q; acc.set(l.r.st,u+q); });
     out = out.filter(l=>l.qty>0);
   }
-
-  // ---------- post-transfer: does receiver become full size? ----------
+  // ---------- does the receiver end up full size? ----------
   const post = new Map();
   out.forEach(l=>{ const k=l.r.st+"#"+l.sk; let v=post.get(k); if(!v){ v=l.r.u.slice(); post.set(k,v);} v[l.i]+=l.qty; });
-  out.forEach(l=>{ l.full = !isCutU(post.get(l.r.st+"#"+l.sk), !!SK[l.sk].plus); });
+  out.forEach(l=>{ const plus=!!SK[l.sk].plus; l.wasCut = isCutU(l.r.u,plus); l.full = !isCutU(post.get(l.r.st+"#"+l.sk), plus); });
   if(S.f.rcvFull!=="any") out = out.filter(l=> triOk(S.f.rcvFull, l.full));
-  return out;
+  return done(out);
 }
 
 // ============================================================
@@ -552,57 +665,77 @@ function run(){
 // ============================================================
 const $ = s=>document.querySelector(s);
 const esc = s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const tipA = t=> `data-tip="${esc(t)}"`;
+const nm = st=> st.name.replace(/^SNITCH - /,"");
 let OUT = [], OUT_ALL = [];
-const sizeLbl = l=> l.i<6 && SK[l.sk].num ? NUMSZ[l.i] : SZ[l.i];
-const RF = [ ["scn","Scenario", l=>"S"+l.scn+" "+SCN[l.scn]], ["cat","Category", l=>D.cats[SK[l.sk].cat]],
-  ["grp","Group", l=>l.g], ["dnr","Donor store", l=>ST[l.d.st].name.replace(/^SNITCH - /,"")],
-  ["rcv","Receiver store", l=>ST[l.r.st].name.replace(/^SNITCH - /,"")], ["size","Size", sizeLbl],
-  ["rank","Receiver rank", l=>"R"+l.rank], ["full","Rcv becomes full", l=>l.full?"Yes":"No"] ];
+OUT_ALL.stats = {fun:{},cutBefore:0,pools:0,poolsSmall:0};
+
+// tooltips: one floating box for every [data-tip]
+document.addEventListener("mouseover", e=>{ const t=e.target.closest("[data-tip]"), b=$("#tip");
+  if(!t){ b.style.display="none"; return; } b.textContent=t.dataset.tip; b.style.display="block"; });
+document.addEventListener("mousemove", e=>{ const b=$("#tip"); if(b.style.display!=="block") return;
+  const x=Math.min(e.clientX+14, innerWidth-b.offsetWidth-8), y=Math.min(e.clientY+14, innerHeight-b.offsetHeight-8);
+  b.style.left=x+"px"; b.style.top=y+"px"; });
+
+// result filters (subset output, no re-run). "full" is the same setting as Receiver rules -> Receiver becomes full size
+const RF = [ ["scn","Scenario", l=>"S"+l.scn+" "+SCN[l.scn]], ["ph","Phase", l=>PH[phOf(l)]], ["cat","Category", l=>D.cats[SK[l.sk].cat]],
+  ["grp","Group", l=>l.g], ["dnr","Donor store", l=>nm(ST[l.d.st])], ["rcv","Receiver store", l=>nm(ST[l.r.st])],
+  ["size","Size", l=>sizeLblI(SK[l.sk],l.i)], ["rank","Receiver rank", l=>"R"+l.rank] ];
 function applyRF(){
   const act = RF.filter(([k])=>S.rf[k]);
   OUT = act.length ? OUT_ALL.filter(l=> act.every(([k,,f])=> f(l)===S.rf[k])) : OUT_ALL.slice();
   OUT.ms = OUT_ALL.ms;
 }
 function buildRF(){
-  // options + unit counts come from the output after the OTHER result filters (cascading)
-  $("#rf").innerHTML = RF.map(([k,lbl,f])=>{
+  const sel = RF.map(([k,lbl,f])=>{
     const others = RF.filter(([k2])=>k2!==k && S.rf[k2]);
     const m=new Map(); OUT_ALL.forEach(l=>{ if(others.every(([k2,,f2])=>f2(l)===S.rf[k2])){ const v=f(l); m.set(v,(m.get(v)||0)+l.qty); } });
     if(S.rf[k] && !m.has(S.rf[k])) m.set(S.rf[k],0);
-    const opts=[...m.entries()].sort((a,b)=> k==="size"||k==="rank"||k==="scn" ? String(a[0]).localeCompare(String(b[0]),undefined,{numeric:true}) : b[1]-a[1]);
+    const opts=[...m.entries()].sort((a,b)=> ["size","rank","scn","ph"].includes(k) ? String(a[0]).localeCompare(String(b[0]),undefined,{numeric:true}) : b[1]-a[1]);
     return `<label>${lbl}<select data-rf="${k}" class="${S.rf[k]?"act":""}"><option value="">All</option>${opts.map(([v,q])=>`<option value="${esc(v)}" ${S.rf[k]===v?"selected":""}>${esc(v)} (${fmt(q)})</option>`).join("")}</select></label>`;
-  }).join("") + `<button class="btn clr" id="rfClear">Clear result filters</button>`;
+  }).join("");
+  const full = `<label ${tipA("Same setting as Receiver rules > Receiver becomes full size. Changing it re-runs the plan.")}>Rcv becomes full<select id="rfFull" class="${S.f.rcvFull!=="any"?"act":""}">${[["any","All"],["yes","Yes"],["no","No"]].map(([v,l])=>`<option value="${v}" ${S.f.rcvFull===v?"selected":""}>${l}</option>`).join("")}</select></label>`;
+  $("#rf").innerHTML = sel + full + `<button class="btn clr" id="rfClear">Clear result filters</button>`;
   $("#rf").querySelectorAll("[data-rf]").forEach(x=>x.onchange=()=>{ S.rf[x.dataset.rf]=x.value; applyRF(); buildRF(); render(); });
+  $("#rfFull").onchange=e=>{ S.f.rcvFull=e.target.value; const s=$('[data-f="rcvFull"]'); if(s) s.value=S.f.rcvFull; recompute(); };
   $("#rfClear").onclick=()=>{ Object.keys(S.rf).forEach(k=>S.rf[k]=""); applyRF(); buildRF(); render(); };
 }
 
-function triRow(key,label){
-  return `<div class="tri"><span>${label}</span><select data-f="${key}">
+// ---------- sidebar building blocks ----------
+const card = (id,title,body,open=true,tip)=> `<details class="cd" id="cd_${id}" ${open?"open":""}><summary ${tip?tipA(tip):""}>${title}</summary><div class="bd">${body}</div></details>`;
+function triRow(key,label,tip){
+  return `<div class="row" ${tip?tipA(tip):""}><span>${label}${tip?'<span class="i">ⓘ</span>':""}</span><select data-f="${key}">
     ${["any","yes","no"].map(v=>`<option value="${v}" ${S.f[key]===v?"selected":""}>${v==="any"?"Any":v==="yes"?"Yes":"No"}</option>`).join("")}</select></div>`;
 }
-function capRow(key,label){ const c=S.caps[key];
-  return `<div class="num"><input type="checkbox" data-cap="${key}" ${c.on?"checked":""}><span>${label}</span><input type="number" min="0" data-capv="${key}" value="${c.v}"></div>`; }
-function msBox(id,items,sel){   // items: [value,label]
-  return `<div class="ms" id="${id}">${items.map(([v,l])=>`<label><input type="checkbox" value="${esc(v)}" ${!sel||sel.has(v)?"checked":""}>${esc(l)}</label>`).join("")}</div>`;
+function capRow(key,label,tip){ const c=S.caps[key];
+  return `<div class="num" ${tip?tipA(tip):""}><input type="checkbox" data-cap="${key}" ${c.on?"checked":""}><span>${label}${tip?'<span class="i">ⓘ</span>':""}</span><input type="number" min="0" data-capv="${key}" value="${c.v}"></div>`; }
+function msBox(id,items,sel,search){   // items: [value,label]
+  return (search?`<input class="full" data-ms="${id}" placeholder="Search...">`:"") +
+    `<div class="ms" id="${id}">${items.map(([v,l])=>`<label><input type="checkbox" value="${esc(v)}" ${!sel||sel.has(v)?"checked":""}>${esc(l)}</label>`).join("")}</div>`;
 }
-const storeItems = ()=> ST.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(s=>[s.bc, s.name.replace(/^SNITCH - /,"")+" ("+s.bc+")"]);
+const msHead = (id,label)=> `<div class="msh">${label}<span><a data-all="${id}">all</a><a data-none="${id}">none</a></span></div>`;
+const storeItems = ()=> ST.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(s=>[s.bc, nm(s)+" ("+s.bc+")"]);
+const winList = `<datalist id="winList">${[5,7,15,30,45,60,90].map(v=>`<option value="${v}">`).join("")}</datalist>`;
+
 // custom store picker: the "1" side is single-select; stores picked on the other side are hidden
 function csBox(side){
   const cs=S.custom, single=(side==="dnr")===(cs.mode==="d1"), sel=cs[side], other=cs[side==="dnr"?"rcv":"dnr"], q=cs.q[side].toLowerCase();
   return storeItems().filter(([bc])=>!other.has(bc)).map(([bc,l])=>`<label class="${q&&!l.toLowerCase().includes(q)?"hid":""}"><input type="${single?"radio":"checkbox"}" name="cs_${side}" value="${bc}" ${sel.has(bc)?"checked":""}>${esc(l)}</label>`).join("");
 }
-function customSec(){
+function customCard(){
   const cs=S.custom, d1=cs.mode==="d1";
   const pick=(side,lbl,multi)=>`<div class="msh">${lbl}<span><span class="note" id="cn_${side}"></span>${multi?`<a data-call="${side}">all shown</a>`:""}<a data-cclr="${side}">clear</a></span></div>
     <input class="full" data-cq="${side}" placeholder="Search store / BC..." value="${esc(cs.q[side])}">
     <div class="ms" id="cs_${side}">${csBox(side)}</div>`;
-  return `<div class="sec"><h3>Custom IST</h3>
+  return card("custom","Custom IST",`
     <div class="seg" id="cmode">${[["d1","1 Donor &rarr; Many Rcv"],["r1","Many Donors &rarr; 1 Rcv"]].map(([v,l])=>`<button data-v="${v}" class="${cs.mode===v?"on":""}">${l}</button>`).join("")}</div>
     ${pick("dnr", d1?"Donor store":"Donor stores", !d1)}
     ${pick("rcv", d1?"Receiver stores":"Receiver store", d1)}
     <div class="msh">SKUs (optional)<span><a id="cSkuClr">clear</a></span></div>
     <textarea class="full" id="cSku" rows="3" placeholder="SKU groups, comma / newline separated. Empty = all SKUs (scenarios decide).">${esc(cs.skuTxt)}</textarea>
-    <div class="note" id="cSkuNote"></div><div class="note" id="cStat"></div></div>`;
+    <div class="note" id="cSkuNote"></div><div class="note" id="cStat"></div>
+    <button class="btn pri full" id="runIST" style="margin-top:8px">Run IST</button>
+    <div class="note" id="dirtyNote"></div>`);
 }
 function csNotes(){
   const cs=S.custom; if(!$("#cStat")) return;
@@ -611,6 +744,7 @@ function csNotes(){
     ? `${cs.skus.size} SKU(s) matched${cs.bad.length?" · not found: "+cs.bad.slice(0,8).join(", ")+(cs.bad.length>8?" ...":""):""} · forced plan (S5), scenario rules skipped`
     : "No SKUs entered: scenarios S1-S4 decide what moves between the picked stores.";
   $("#cStat").textContent = csReady() ? `${cs.dnr.size} donor(s) → ${cs.rcv.size} receiver(s)` : "Pick at least 1 donor and 1 receiver.";
+  const dn=$("#dirtyNote"); if(dn){ dn.className = S.dirty ? "note warn" : "note"; dn.textContent = S.dirty ? "Settings changed - press Run IST to update the plan." : (S.ran ? "Plan is up to date." : ""); }
 }
 function parseSkus(txt){
   const cs=S.custom, toks=txt.toUpperCase().split(/[\s,;]+/).filter(Boolean), hit=new Set(), bad=[];
@@ -618,48 +752,59 @@ function parseSkus(txt){
     if(i===undefined) bad.push(t); else hit.add(i); });
   cs.skuTxt=txt; cs.skus=toks.length?hit:null; cs.bad=bad;
 }
+
 function buildControls(){
-  const CU = S.page==="custom";
-  const stItems = storeItems();
-  const cluItems = [...CLUS.map(c=>[c,"Cluster: "+c]), ...CITIES.map(c=>["city:"+c,"City: "+c])];
-  $("#ctl").innerHTML = (CU ? customSec() : `
-  <div class="sec"><h3>IST type</h3>
+  const CU = S.page==="custom", A=S.alloc;
+  const typeCard = card("type","IST type",`
     <div class="seg" id="type">${[["city","Within City"],["cluster","Within Cluster"],["inter","Inter Cluster"]].map(([v,l])=>`<button data-v="${v}" class="${S.type===v?"on":""}">${l}</button>`).join("")}</div>
     <div class="note" id="typeNote"></div>
-    <label class="ck" style="margin-top:8px"><input type="checkbox" id="crossZone" ${S.crossZone?"checked":""}> Allow IST across zones (North &harr; South)</label></div>`) + `
-  <div class="sec"><h3>Scenarios</h3>
+    <label class="ck" style="margin-top:8px" ${tipA("Off: North and South stores are never paired. On: any zone can send to any zone.")}><input type="checkbox" id="crossZone" ${S.crossZone?"checked":""}> Allow IST across zones (North &harr; South)<span class="i">ⓘ</span></label>`);
+  const scenCard = card("scen","Scenarios (who donates)",`
     ${CU?`<div class="note" style="margin:0 0 6px">Used when no SKUs are entered.</div>`:""}
-    ${[1,2,3,4].map(n=>`<label class="ck"><input type="checkbox" data-scn="${n}" ${S.scen[n]?"checked":""}><span class="tag s${n}">S${n}</span> ${SCN[n]}</label>`).join("")}
-    <div class="num"><span>Donor last inward older than (days)</span><input type="number" id="inwDays" value="${S.inwDays}"></div>
-    <label class="ck"><input type="checkbox" id="remR1" ${S.remainderR1?"checked":""}> Send remainder to R1</label></div>
-  <div class="sec"><h3>Cut filters</h3>
-    ${triRow("whCut","WH cut (WH can't form pivotal set)")}
-    ${triRow("cluCut","Cluster cut (group can't form set)")}
-    ${triRow("ecoCut","Ecosystem cut (stores + WH &lt; 5 sets)")}
-    ${triRow("nrc","Donor is NRC")}
-    ${triRow("dnrCut","Donor is cut")}
-    ${triRow("rcvCut","Receiver is cut")}
-    ${triRow("rcvFull","Receiver becomes full size")}
-    <label class="ck"><input type="checkbox" id="rcvStr" ${S.rcvStrRule?"checked":""}> Receiver STR &gt; group STR</label>
-    <label class="ck"><input type="checkbox" id="rcvSales" ${S.rcvNeedSales?"checked":""}> Receiver has L30 sales</label></div>
-  <div class="sec"><h3>Constraints (apply only when ticked)</h3>
-    ${capRow("maxRcv","Max receivers per donor")}
-    ${capRow("maxDnr","Max donors per receiver")}
-    ${capRow("laneMin","Min units per donor&rarr;receiver")}
-    ${capRow("lineMin","Min qty per SKU-size line")}
-    ${capRow("lineMax","Max qty per SKU-size line")}
-    ${capRow("skuMax","Max qty per SKU per receiver")}
-    ${capRow("rcvMaxUnits","Max units into a receiver")}</div>
-  <div class="sec"><h3>Conditions</h3>
-    <div class="tri"><span>Size type</span><select id="sizeType">
+    ${[1,2,3,4].map(n=>`<label class="ck" ${tipA(SCN_TIP[n])}><input type="checkbox" data-scn="${n}" ${S.scen[n]?"checked":""}><span class="tag s${n}">S${n}</span> ${SCN[n]}<span class="i">ⓘ</span></label>`).join("")}
+    ${winList}
+    <div class="row" ${tipA("S1 & S3: donor has had no offline sale of the style in the last N days. S4 uses the opposite: a sale within N days.")}><span>No sales in last (days) · S1, S3, S4<span class="i">ⓘ</span></span><input type="number" min="1" list="winList" id="win" value="${S.win}"></div>
+    <div class="row" ${tipA("S2 (full set): donor has had no offline sale of the style in the last N days.")}><span>No sales in last (days) · S2<span class="i">ⓘ</span></span><input type="number" min="1" list="winList" id="win2" value="${S.win2}"></div>
+    <div class="row" ${tipA("Donor must have received the style at least N days ago, so new arrivals get time to sell. Inward = last B2B inward, else the first order date on the day the store first had stock.")}><span>Donor last inward older than (days)<span class="i">ⓘ</span></span><input type="number" min="0" list="winList" id="inwDays" value="${S.inwDays}"></div>`);
+  const prodCard = card("prod","Product & style",`
+    <div class="row"><span>Size type</span><select id="sizeType">
       ${[["all","All"],["regular","Regular only"],["plus","Plus only"]].map(([v,l])=>`<option value="${v}" ${S.sizeType===v?"selected":""}>${l}</option>`).join("")}</select></div>
-    <div class="msh">Categories<span><a data-all="msCat">all</a><a data-none="msCat">none</a></span></div>
-    ${msBox("msCat", D.cats.map((c,i)=>[i,c]), S.cats)}
-    ${CU?"":`<div class="msh">Donor clusters / cities<span><a data-all="msDC">all</a><a data-none="msDC">none</a></span></div>${msBox("msDC",cluItems,S.dnrClu)}
-    <div class="msh">Receiver clusters / cities<span><a data-all="msRC">all</a><a data-none="msRC">none</a></span></div>${msBox("msRC",cluItems,S.rcvClu)}
-    <div class="msh">Donor stores<span><a data-all="msDS">all</a><a data-none="msDS">none</a></span></div>${msBox("msDS",stItems,S.dnrSt)}
-    <div class="msh">Receiver stores<span><a data-all="msRS">all</a><a data-none="msRS">none</a></span></div>${msBox("msRS",stItems,S.rcvSt)}`}
-    <button class="btn" id="reset" style="margin-top:10px;width:100%">Reset ${CU?"Custom IST":"all"}</button></div>`;
+    ${triRow("whCut","WH cut","Warehouse can't form a pivotal set (S≥3, M≥4, L≥4, XL≥3).")}
+    ${triRow("cluCut","Group cut","All stores of the group together can't form one pivotal set.")}
+    ${triRow("ecoCut","Ecosystem cut","All stores + WH together hold fewer than 5 pivotal sets (S 15, M 20, L 20, XL 15).")}
+    ${msHead("msCat","Categories")}${msBox("msCat", D.cats.map((c,i)=>[i,c]), S.cats)}`, false);
+  const dnrCard = card("dnr","Donor rules",`
+    ${triRow("dnrCut","Donor is cut","Yes = only broken-set donors; No = only full-set donors.")}
+    ${triRow("nrc","Donor is NRC","NRC = broken set the warehouse can't refill.")}`, false);
+  const rcvCard = card("rcv","Receiver rules",`
+    ${triRow("rcvCut","Receiver is cut","Yes = only send to broken-set stores; No = only to full-set stores.")}
+    ${triRow("rcvFull","Receiver becomes full size","Keep only lines where the receiver ends with a full size set (Yes) or still broken (No). Same as the result filter above the table.")}
+    <label class="ck" ${tipA("Receiver's sell-through (L30 sales / opening stock) must beat the group's for this style.")}><input type="checkbox" id="rcvStr" ${S.rcvStrRule?"checked":""}> Receiver STR &gt; group STR<span class="i">ⓘ</span></label>
+    <label class="ck" ${tipA("Receiver must have sold the style in the last 30 days.")}><input type="checkbox" id="rcvSales" ${S.rcvNeedSales?"checked":""}> Receiver has L30 sales<span class="i">ⓘ</span></label>
+    <label class="ck" ${tipA("S3 only: send only to stores that already hold a full size set.")}><input type="checkbox" id="s3Full" ${S.s3Full?"checked":""}> S3: receiver must already be full<span class="i">ⓘ</span></label>`, false);
+  const allocCard = card("alloc","Allocation (how units are split)",`
+    ${CU?"":`<div class="row" ${tipA("Maximum stores one donor sends a style to. Ranked by 1) missing sizes the donor can fill, 2) size STR, 3) distance.")}><span>Receivers per donor<span class="i">ⓘ</span></span>
+      <div class="seg" id="nRcv" style="width:170px">${[1,2,3,4,5].map(n=>`<button data-v="${n}" class="${A.n===n?"on":""}">${n}</button>`).join("")}</div></div>`}
+    <label class="ck" ${tipA("After broken sets are made full, leftover units strengthen full sets: only stores that sold the SKU and whose fill rate is below the limit.")}><input type="checkbox" id="strengthen" ${A.strengthen?"checked":""}> Phase 2: strengthen full sets<span class="i">ⓘ</span></label>
+    <div class="row" ${tipA("Fill rate = store apparel inventory / base stock (GS_SHEET3). Stores at or above this are not strengthened. Unknown base stock = allowed.")}><span>&nbsp;&nbsp;only if store fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="fillMax" value="${A.fillMax}"></div>
+    <label class="ck" ${tipA("On: keep giving +1 set per receiver per round (R1 to RN, then back to R1) until the donor runs out. Off: only one round.")}><input type="checkbox" id="repeat" ${A.repeat?"checked":""}> &nbsp;&nbsp;Repeat rounds until donor stock is used up<span class="i">ⓘ</span></label>`);
+  const capCard = card("caps","Constraints (apply only when ticked)",`
+    ${capRow("maxDnr","Max donors per receiver","A receiver keeps only its N biggest donor stores.")}
+    ${capRow("styleMin","Min units per style per store pair","Drops a style move from one donor to one receiver below N units (removes 1-2 unit tail moves, keeps 1-unit size fills inside bigger moves).")}
+    ${capRow("laneMin","Min units per store pair","Drops a whole donor→receiver shipment below N units.")}
+    ${capRow("lineMin","Min qty per SKU-size line","Drops single size lines below N units. Note: blocks 1-unit XS/XXL fills.")}
+    ${capRow("lineMax","Max qty per SKU-size line","Caps each size line at N units.")}
+    ${capRow("skuMax","Max qty per SKU per receiver","Caps all sizes of one style into one receiver.")}
+    ${capRow("rcvMaxUnits","Max units into a receiver","Caps the total units a receiver gets.")}`, false);
+  const g=S.geo, st=storeItems();
+  const geoCard = side=> card(side+"Geo", side==="dnr"?"Donor geography":"Receiver geography",`
+    ${msHead(side+"City","Cities")}${msBox("ms_"+side+"City", CITIES.map(c=>[c,c]), g[side+"City"])}
+    ${msHead(side+"Clu","Clusters")}${msBox("ms_"+side+"Clu", CLUS.map(c=>[c,c]), g[side+"Clu"])}
+    ${msHead(side+"St","Stores")}${msBox("ms_"+side+"St", st, g[side+"St"], true)}`, false,
+    "A store must match all three: its city, its cluster and the store itself must be ticked.");
+  $("#ctl").innerHTML = (CU ? customCard() : typeCard) + scenCard + allocCard + rcvCard + dnrCard + capCard + prodCard
+    + (CU ? "" : geoCard("dnr") + geoCard("rcv"))
+    + `<button class="btn full" id="reset">Reset ${CU?"Custom IST":"Auto IST"}</button>`;
   wire();
 }
 function readMs(id, num){ const box=$("#"+id), all=[...box.querySelectorAll("input")], on=all.filter(x=>x.checked).map(x=>num?+x.value:x.value);
@@ -668,180 +813,224 @@ function wireCustom(){
   const cs=S.custom, oth=s=> s==="dnr"?"rcv":"dnr";
   const redraw=s=>{ $("#cs_"+s).innerHTML=csBox(s); };
   $("#cmode").querySelectorAll("button").forEach(b=>b.onclick=()=>{ if(cs.mode===b.dataset.v) return; cs.mode=b.dataset.v;
-    const one = cs.mode==="d1" ? cs.dnr : cs.rcv; if(one.size>1){ const f=[...one][0]; one.clear(); one.add(f); }   // single side keeps first pick
+    const one = cs.mode==="d1" ? cs.dnr : cs.rcv; if(one.size>1){ const f=[...one][0]; one.clear(); one.add(f); }
     buildControls(); recompute(); });
   ["dnr","rcv"].forEach(s=>{
-    $("#cs_"+s).onchange=()=>{ cs[s]=new Set([...$("#cs_"+s).querySelectorAll("input:checked")].map(x=>+x.value)); redraw(oth(s)); csNotes(); recompute(); };
+    $("#cs_"+s).onchange=()=>{ cs[s]=new Set([...$("#cs_"+s).querySelectorAll("input:checked")].map(x=>+x.value)); redraw(oth(s)); recompute(); };
     $(`[data-cq="${s}"]`).oninput=e=>{ cs.q[s]=e.target.value; redraw(s); };
-    $(`[data-cclr="${s}"]`).onclick=()=>{ cs[s].clear(); redraw("dnr"); redraw("rcv"); csNotes(); recompute(); };
+    $(`[data-cclr="${s}"]`).onclick=()=>{ cs[s].clear(); redraw("dnr"); redraw("rcv"); recompute(); };
     const all=$(`[data-call="${s}"]`); if(all) all.onclick=()=>{
-      $("#cs_"+s).querySelectorAll("label:not(.hid) input").forEach(x=>cs[s].add(+x.value)); redraw(s); redraw(oth(s)); csNotes(); recompute(); };
+      $("#cs_"+s).querySelectorAll("label:not(.hid) input").forEach(x=>cs[s].add(+x.value)); redraw(s); redraw(oth(s)); recompute(); };
   });
-  let st; $("#cSku").oninput=e=>{ clearTimeout(st); st=setTimeout(()=>{ parseSkus(e.target.value); csNotes(); recompute(); },400); };
-  $("#cSkuClr").onclick=()=>{ $("#cSku").value=""; parseSkus(""); csNotes(); recompute(); };
+  let st; $("#cSku").oninput=e=>{ clearTimeout(st); st=setTimeout(()=>{ parseSkus(e.target.value); recompute(); },400); };
+  $("#cSkuClr").onclick=()=>{ $("#cSku").value=""; parseSkus(""); recompute(); };
+  $("#runIST").onclick=()=> recompute(true);
   csNotes();
 }
 function wire(){
-  const c=$("#ctl"), CU=S.page==="custom";
+  const c=$("#ctl"), CU=S.page==="custom", on=(id,ev,fn)=>{ const x=$("#"+id); if(x) x[ev]=fn; };
   if(CU) wireCustom();
   else {
     c.querySelectorAll("#type button").forEach(b=>b.onclick=()=>{ S.type=b.dataset.v; buildControls(); recompute(); });
-    $("#crossZone").onchange=e=>{S.crossZone=e.target.checked; recompute();};
+    on("crossZone","onchange",e=>{S.crossZone=e.target.checked; recompute();});
+    c.querySelectorAll("#nRcv button").forEach(b=>b.onclick=()=>{ S.alloc.n=+b.dataset.v; c.querySelectorAll("#nRcv button").forEach(x=>x.classList.toggle("on",x===b)); recompute(); });
+    $("#typeNote").textContent = {city:"Stores in the same city / geo-cluster (STORE_CLUSTERS). Single-store cities are skipped.",
+      cluster:"Stores in the same OFFLINE_MASTER cluster.", inter:"Any store to any store (pan-India)."}[S.type];
   }
   c.querySelectorAll("[data-scn]").forEach(x=>x.onchange=()=>{S.scen[x.dataset.scn]=x.checked; recompute();});
-  $("#inwDays").onchange=e=>{S.inwDays=+e.target.value||0; recompute();};
-  $("#remR1").onchange=e=>{S.remainderR1=e.target.checked; recompute();};
+  const numIn=(id,set)=> on(id,"onchange",e=>{ set(Math.max(0,+e.target.value||0)); recompute(); });
+  numIn("win",v=>S.win=Math.max(1,v)); numIn("win2",v=>S.win2=Math.max(1,v)); numIn("inwDays",v=>S.inwDays=v); numIn("fillMax",v=>S.alloc.fillMax=v);
   c.querySelectorAll("[data-f]").forEach(x=>x.onchange=()=>{S.f[x.dataset.f]=x.value; recompute();});
-  $("#rcvStr").onchange=e=>{S.rcvStrRule=e.target.checked; recompute();};
-  $("#rcvSales").onchange=e=>{S.rcvNeedSales=e.target.checked; recompute();};
+  on("rcvStr","onchange",e=>{S.rcvStrRule=e.target.checked; recompute();});
+  on("rcvSales","onchange",e=>{S.rcvNeedSales=e.target.checked; recompute();});
+  on("s3Full","onchange",e=>{S.s3Full=e.target.checked; recompute();});
+  on("strengthen","onchange",e=>{S.alloc.strengthen=e.target.checked; recompute();});
+  on("repeat","onchange",e=>{S.alloc.repeat=e.target.checked; recompute();});
   c.querySelectorAll("[data-cap]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.cap].on=x.checked; recompute();});
   c.querySelectorAll("[data-capv]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.capv].v=+x.value||0; if(S.caps[x.dataset.capv].on) recompute();});
-  $("#sizeType").onchange=e=>{S.sizeType=e.target.value; recompute();};
+  on("sizeType","onchange",e=>{S.sizeType=e.target.value; recompute();});
   const msRead=()=>{ const cs=readMs("msCat",true); S.cats = cs || new Set(D.cats.map((_,i)=>i));
-    if(!CU){ S.dnrClu=readMs("msDC"); S.rcvClu=readMs("msRC"); S.dnrSt=readMs("msDS",true); S.rcvSt=readMs("msRS",true); } recompute(); };
-  ["msCat","msDC","msRC","msDS","msRS"].forEach(id=>{ const b=$("#"+id); if(b) b.onchange=msRead; });
-  c.querySelectorAll("[data-all],[data-none]").forEach(a=>a.onclick=()=>{ const id=a.dataset.all||a.dataset.none;
-    $("#"+id).querySelectorAll("input").forEach(x=>x.checked=!!a.dataset.all); msRead(); });
+    if(!CU) ["dnr","rcv"].forEach(s=>{ S.geo[s+"City"]=readMs("ms_"+s+"City"); S.geo[s+"Clu"]=readMs("ms_"+s+"Clu"); S.geo[s+"St"]=readMs("ms_"+s+"St",true); });
+    recompute(); };
+  c.querySelectorAll(".ms[id^=ms]").forEach(b=> b.onchange=msRead);
+  c.querySelectorAll("[data-all],[data-none]").forEach(a=>a.onclick=()=>{ const id=a.dataset.all||a.dataset.none, box=$("#"+(id==="msCat"?id:"ms_"+id));
+    box.querySelectorAll("label:not(.hid) input").forEach(x=>x.checked=!!a.dataset.all); msRead(); });
+  c.querySelectorAll("[data-ms]").forEach(inp=> inp.oninput=()=>{ const q=inp.value.toLowerCase();
+    $("#"+inp.dataset.ms).querySelectorAll("label").forEach(l=> l.classList.toggle("hid", !!q && !l.textContent.toLowerCase().includes(q))); });
   $("#reset").onclick=()=>{ if(CU) SC=mkState("custom"); else SA=mkState("auto"); setPage(S.page); };
-  if(!CU) $("#typeNote").textContent = {city:"Stores in the same city / geo-cluster (STORE_CLUSTERS). Single-store cities are excluded.",
-    cluster:"Stores in the same OFFLINE_MASTER cluster.", inter:"Any store to any store (pan-India)."}[S.type];
 }
-// Auto IST / Custom IST pages keep separate settings + results view
 function setPage(pg){
   S = pg==="custom" ? SC : SA;
   $("#page").querySelectorAll("button").forEach(b=>b.classList.toggle("on",b.dataset.v===pg));
   $("#tabs").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x.dataset.t===S.tab));
   $("#search").value = S.q;
-  buildControls(); recompute();
+  buildControls();
+  if(S.page==="custom"){      // show the last Custom run (or nothing yet); never the Auto output
+    OUT_ALL = S.lastOut || Object.assign([], {stats:{fun:{},cutBefore:0,pools:0,poolsSmall:0}, ms:0});
+    applyRF(); buildRF(); csNotes(); render();
+  } else recompute(true);
 }
 
-function recompute(){
+// Auto IST re-runs on every change. Custom IST only re-runs when "Run IST" is pressed.
+function recompute(force){
+  if(S.page==="custom" && force!==true){ if(S.ran || csReady()) S.dirty = true; csNotes(); render(); return; }
   document.body.classList.add("busy");
   setTimeout(()=>{ const t=performance.now(); OUT_ALL = run(); OUT_ALL.ms = Math.round(performance.now()-t);
-    applyRF(); buildRF(); document.body.classList.remove("busy"); render(); }, 10);
+    if(S.page==="custom"){ S.ran=true; S.dirty=false; S.lastOut=OUT_ALL; }
+    applyRF(); buildRF(); csNotes(); document.body.classList.remove("busy"); render(); }, 10);
 }
 
 function kpis(){
   const units=sum(OUT.map(l=>l.qty)), d=new Set(OUT.map(l=>l.d.st)), r=new Set(OUT.map(l=>l.r.st)),
         s=new Set(OUT.map(l=>l.sk)), lanes=new Set(OUT.map(l=>l.d.st+"|"+l.r.st));
-  const full = new Set(OUT.filter(l=>l.full).map(l=>l.r.st+"#"+l.sk)).size, rs=new Set(OUT.map(l=>l.r.st+"#"+l.sk)).size;
-  $("#kpis").innerHTML = [["Units",fmt(units)],["Lines (SKU-size)",fmt(OUT.length)],["Styles",fmt(s.size)],
-    ["Donors / Receivers",d.size+" / "+r.size],["Lanes",fmt(lanes.size)],["Receiver full-size",rs?Math.round(full*100/rs)+"%":"-"]]
-    .map(([l,v])=>`<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
+  const cutR=new Set(OUT.filter(l=>l.wasCut).map(l=>l.r.st+"#"+l.sk)), fixed=new Set(OUT.filter(l=>l.wasCut&&l.full).map(l=>l.r.st+"#"+l.sk));
+  $("#kpis").innerHTML = [
+    ["Units",fmt(units),"Total pieces moved."],
+    ["SKU-size rows",fmt(OUT.length),"One row per donor → receiver → SKU size (e.g. 4MSS123-M). This is the upload file row count."],
+    ["Styles",fmt(s.size),"Distinct styles (SKU groups) moved."],
+    ["Donors / Receivers",d.size+" / "+r.size,"Distinct stores sending / receiving."],
+    ["Store pairs",fmt(lanes.size),"Distinct donor → receiver store combinations, i.e. separate shipments."],
+    ["Cut → full",cutR.size?pct(fixed.size,cutR.size)+" ("+fmt(fixed.size)+")":"-","Of the broken-set receivers that get stock, how many end with a full size set."]]
+    .map(([l,v,t])=>`<div class="kpi" ${tipA(t)}><div class="l">${l} <span class="i">ⓘ</span></div><div class="v">${v}</div></div>`).join("");
 }
-const COLS = [["scn","Scn"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],
-  ["code","SKU code"],["qty","Qty",1],["cat","Category"],["rank","R#",1],["dsz","Donor shelf sizes"],["rsz","Rcv sizes"],["full","Rcv full?"],["g","Group"]];
-const szStr = (u,sk)=> u.map((v,i)=>v>0?(i<6&&sk.num?NUMSZ[i]:SZ[i])+":"+v:null).filter(Boolean).join(" ");
+const COLS = [["scn","Scn"],["ph","Phase"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],
+  ["code","SKU code"],["qty","Qty",1],["cat","Category"],["rank","R#",1],["dsz","Donor shelf sizes"],["rsz","Rcv sizes (before)"],["full","Rcv full?"],["g","Group"]];
+const szStr = (u,sk)=> u.map((v,i)=>v>0?sizeLblI(sk,i)+":"+v:null).filter(Boolean).join(" ");
 function lineRow(l){ const sk=SK[l.sk], d=ST[l.d.st], r=ST[l.r.st];
-  return {scn:l.scn,g:l.g,dbc:d.bc,dst:d.name,rbc:r.bc,rst:r.name,code:sizeCode(sk,l.i),cat:D.cats[sk.cat],qty:l.qty,rank:l.rank,
+  return {scn:l.scn,ph:PH[phOf(l)],g:l.g,dbc:d.bc,dst:d.name,rbc:r.bc,rst:r.name,code:sizeCode(sk,l.i),cat:D.cats[sk.cat],qty:l.qty,rank:l.rank,
           dsz:szStr(l.d.p,sk),rsz:szStr(l.r.u,sk),full:l.full?"Yes":"No"}; }
 function sortRows(rows){ const {col,dir}=S.sort; return rows.sort((a,b)=> (a[col]>b[col]?1:a[col]<b[col]?-1:0)*dir); }
 function table(cols,rows,limit){
   const shown = rows.slice(0,limit||rows.length);
+  const cell=(k,v)=> k==="scn"?`<span class="tag s${v}">S${v}</span>`: k==="ph"?`<span class="tag ${v===PH[2]?"p2":"p1"}">${esc(v)}</span>`: esc(v);
   return `<div class="tbl"><table><thead><tr>${cols.map(([k,l,n])=>`<th data-col="${k}" class="${n?"n":""}">${l}${S.sort.col===k?(S.sort.dir<0?" &darr;":" &uarr;"):""}</th>`).join("")}</tr></thead>
-  <tbody>${shown.map(r=>`<tr>${cols.map(([k,,n])=>`<td class="${n?"n":""}">${k==="scn"?`<span class="tag s${r[k]}">S${r[k]}</span>`:esc(r[k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
-  <div class="foot">${fmt(rows.length)} rows${rows.length>shown.length?` (showing first ${fmt(shown.length)} &mdash; downloads include all)`:""} &middot; computed in ${OUT.ms} ms</div>`;
+  <tbody>${shown.map(r=>`<tr>${cols.map(([k,,n])=>`<td class="${n?"n":""}">${cell(k,r[k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
+  <div class="foot">${fmt(rows.length)} rows${rows.length>shown.length?` (showing first ${fmt(shown.length)} &mdash; downloads include all)`:""} &middot; computed in ${OUT.ms??0} ms</div>`;
 }
+const stbl = (head,rows,numFrom=1)=> `<table><thead><tr>${head.map((h,i)=>`<th class="${i>=numFrom?"n":""}">${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((v,i)=>`<td class="${i>=numFrom?"n":""}">${v}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 function filtered(rows){ const q=S.q.trim().toLowerCase(); if(!q) return rows;
   return rows.filter(r=>Object.values(r).some(v=>String(v).toLowerCase().includes(q))); }
 
 function render(){
   kpis();
   const v=$("#view");
-  if(S.page==="custom" && !csReady() && S.tab!=="sql"){
-    v.innerHTML = `<div class="empty">Pick donor and receiver stores in the <b>Custom IST</b> panel to build a plan.</div>`; return; }
+  if(S.page==="custom" && !S.ran && !["logic","ana"].includes(S.tab)){
+    v.innerHTML = `<div class="empty">${csReady()?"Press <b>Run IST</b> in the Custom IST panel to build the plan.":"Pick donor and receiver stores in the <b>Custom IST</b> panel, then press <b>Run IST</b>."}</div>`; return; }
   if(S.tab==="lines") v.innerHTML = table(COLS, sortRows(filtered(OUT.map(lineRow))), 1500);
   else if(S.tab==="lanes"){
     const m=new Map(); OUT.forEach(l=>{ const k=l.d.st+"|"+l.r.st; let a=m.get(k);
       if(!a){ a={dbc:ST[l.d.st].bc,dst:ST[l.d.st].name,rbc:ST[l.r.st].bc,rst:ST[l.r.st].name,g:l.g,qty:0,lines:0,skus:new Set()}; m.set(k,a);} a.qty+=l.qty; a.lines++; a.skus.add(l.sk); });
-    const rows=[...m.values()].map(a=>({...a,skus:a.skus.size}));
-    v.innerHTML = table([["g","Group"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],["skus","Styles",1],["lines","Lines",1],["qty","Units",1]], sortRows(filtered(rows)));
+    v.innerHTML = table([["g","Group"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],["skus","Styles",1],["lines","SKU-size rows",1],["qty","Units",1]],
+      sortRows(filtered([...m.values()].map(a=>({...a,skus:a.skus.size})))));
   } else if(S.tab==="scen"){
     const m=new Map(); OUT.forEach(l=>{ const k=l.g+"|"+l.scn; let a=m.get(k);
       if(!a){ a={g:l.g,scn:l.scn,reason:SCN[l.scn],qty:0,lines:0,d:new Set(),r:new Set(),s:new Set()}; m.set(k,a);} a.qty+=l.qty; a.lines++; a.d.add(l.d.st); a.r.add(l.r.st); a.s.add(l.sk); });
-    const rows=[...m.values()].map(a=>({g:a.g,scn:a.scn,reason:a.reason,dn:a.d.size,rc:a.r.size,skus:a.s.size,lines:a.lines,qty:a.qty}));
-    v.innerHTML = table([["g","Group"],["scn","Scn"],["reason","Reason"],["dn","Donors",1],["rc","Receivers",1],["skus","Styles",1],["lines","Lines",1],["qty","Units",1]], sortRows(filtered(rows)));
-  } else v.innerHTML = `<pre class="sql">${esc(sqlText())}</pre>`;
-  v.querySelectorAll("th[data-col]").forEach(th=>th.onclick=()=>{ const c=th.dataset.col;
+    v.innerHTML = table([["g","Group"],["scn","Scn"],["reason","Reason"],["dn","Donors",1],["rc","Receivers",1],["skus","Styles",1],["lines","SKU-size rows",1],["qty","Units",1]],
+      sortRows(filtered([...m.values()].map(a=>({g:a.g,scn:a.scn,reason:a.reason,dn:a.d.size,rc:a.r.size,skus:a.s.size,lines:a.lines,qty:a.qty})))));
+  } else if(S.tab==="ana") v.innerHTML = `<div class="doc">${analysisHTML()}</div>`;
+  else v.innerHTML = `<div class="doc">${logicHTML()}</div>`;
+  v.querySelectorAll(".tbl th[data-col]").forEach(th=>th.onclick=()=>{ const c=th.dataset.col;
     S.sort = S.sort.col===c ? {col:c,dir:-S.sort.dir} : {col:c,dir:-1}; render(); });
 }
 
-// Equivalent SQL for the current toggles (for audit / re-running in a worksheet)
-function sqlText(){
-  if(S.page==="custom") return customSqlText();
-  const part = (S.type==="city"?"sc.CLUSTER_NAME":S.type==="cluster"?"om.CLUSTER":"'PAN INDIA'") + (S.crossZone?"":", z.ZONE");
-  const tri=(m,expr)=> m==="any"?null:(m==="yes"?expr:"NOT ("+expr+")");
-  const w=[ S.type==="city"?"sc.STORES_IN_CLUSTER >= 2":null,
-    tri(S.f.whCut,"WH_CUT"), tri(S.f.cluCut,"GROUP_CUT"), tri(S.f.ecoCut,"ECOSYSTEM_CUT"),
-    S.cats.size<D.cats.length?"CATEGORY IN ("+[...S.cats].map(i=>"'"+D.cats[i]+"'").join(", ")+")":null,
-    S.sizeType!=="all"?"IS_PLUS = "+(S.sizeType==="plus"?1:0):null].filter(Boolean);
-  const dw=[`(INW_DAYS IS NULL OR INW_DAYS >= ${S.inwDays})`,"SALES_RANK > 1  -- S1-S3 only",
-    tri(S.f.dnrCut,"IS_CUT"), tri(S.f.nrc,"IS_NRC"),
-    S.dnrClu?"donor cluster/city IN ("+[...S.dnrClu].map(x=>"'"+x+"'").join(", ")+")":null,
-    S.dnrSt?"donor BRANCH_CODE IN ("+[...S.dnrSt].join(", ")+")":null].filter(Boolean);
-  const rw=[S.rcvNeedSales?"L30 > 0":null, S.rcvStrRule?"STR > GROUP_STR  -- SUM(L30)/SUM(opening inv) over PARTITION BY ("+part+", SKU)":null,
-    tri(S.f.rcvCut,"IS_CUT"), S.rcvClu?"receiver cluster/city IN ("+[...S.rcvClu].map(x=>"'"+x+"'").join(", ")+")":null,
-    S.rcvSt?"receiver BRANCH_CODE IN ("+[...S.rcvSt].join(", ")+")":null].filter(Boolean);
-  const caps=Object.entries(S.caps).filter(([,c])=>c.on).map(([k,c])=>"--   "+k+" = "+c.v);
-  return `-- IST type      : ${({city:"WITHIN CITY",cluster:"WITHIN CLUSTER",inter:"INTER CLUSTER"})[S.type]}  | cross-zone: ${S.crossZone?"ALLOWED":"BLOCKED"}
--- Scenarios     : ${[1,2,3,4].filter(n=>S.scen[n]).map(n=>"S"+n).join(", ")||"none"}
--- Pool partition: PARTITION BY (${part}, SKU_GROUP)
-
-WITH pool AS (
-  SELECT b.*, s.STORE_NAME, ${part} AS GRP,
-         ROW_NUMBER() OVER (PARTITION BY ${part}, b.SKU ORDER BY L30 DESC, ROS DESC, AVAIL DESC) AS SALES_RANK
-  FROM ist_base b JOIN stores s USING (BC)
-  ${w.length?"WHERE "+w.join("\n    AND "):""}
-),
-donors AS (            -- S1: IS_CUT AND IS_NRC AND L30 = 0
-  SELECT * FROM pool   -- S2: NOT IS_CUT AND L30 = 0 AND L90 = 0
-  WHERE ${dw.join("\n    AND ")}   -- S3: IS_CUT AND NOT IS_NRC AND L30 = 0 (receiver must be full set)
-),                     -- S4: IS_CUT AND IS_NRC AND L30 > 0, bottom 50% by stock donate to top-3 of top 50%
-receivers AS (
-  SELECT * FROM pool
-  ${rw.length?"WHERE "+rw.join("\n    AND "):""}
-)
--- Per donor: rank receivers by |pincode diff| ASC, STR DESC, ROS DESC, stock DESC; take top 3
--- Gap-fill ratio XS:1 S:2 M:3 L:3 XL:2 XXL:1 -> R1 2 sets, R2 2 sets, R3 1 set${S.remainderR1?", remainder to R1":""}
--- PLUS SKUs: all units to R1
--- Constraints applied after allocation:
-${caps.length?caps.join("\n"):"--   none"}
-${S.f.rcvFull!=="any"?"-- Keep lines where receiver becomes full size = "+S.f.rcvFull.toUpperCase():""}`;
+// ---------- Logic tab: plain-English description of the current settings ----------
+function logicHTML(){
+  const CU=S.page==="custom", cs=S.custom, A=S.alloc, on=[1,2,3,4].filter(n=>S.scen[n]);
+  const tri=(m,y,n)=> m==="any"?null:(m==="yes"?y:n);
+  const caps=[["maxDnr","each receiver keeps at most %v donor stores"],["styleMin","a style move between two stores needs at least %v units"],
+    ["laneMin","a donor→receiver shipment needs at least %v units"],["lineMin","each size line needs at least %v units"],["lineMax","each size line is capped at %v units"],
+    ["skuMax","a receiver gets at most %v units of one style"],["rcvMaxUnits","a receiver gets at most %v units in total"]]
+    .filter(([k])=>S.caps[k].on).map(([k,t])=>t.replace("%v",S.caps[k].v));
+  const where = CU ? `<b>Custom IST</b>, ${cs.mode==="d1"?"1 donor → many receivers":"many donors → 1 receiver"}. Donors: ${[...cs.dnr].join(", ")||"none picked"}. Receivers: ${[...cs.rcv].join(", ")||"none picked"}.`
+    : `<b>${({city:"Within City",cluster:"Within Cluster",inter:"Inter Cluster (pan-India)"})[S.type]}</b>. Stores are only paired inside the same ${S.type==="city"?"city":S.type==="cluster"?"cluster":"country"}${S.crossZone?"; North and South can be mixed":", and North and South are kept apart"}.${S.type==="city"?" Cities with a single store are skipped.":""}`;
+  const forced = CU && cs.skus;
+  const dn = forced ? [`Only the ${cs.skus.size} SKU(s) you entered. Every picked donor that has them on the shelf sends them (scenario S5). Scenario, sales, inward and top-seller rules are skipped.`]
+   : [ on.length ? null : "<span class='warn'>No scenario is ticked, so nothing moves.</span>",
+     S.scen[1]?`<span class="tag s1">S1</span> Broken set the warehouse can't refill, with no sale in the last <b>${S.win}</b> days.`:null,
+     S.scen[2]?`<span class="tag s2">S2</span> Full set with no sale in the last <b>${S.win2}</b> days.`:null,
+     S.scen[3]?`<span class="tag s3">S3</span> Broken set the warehouse can refill, with no sale in the last <b>${S.win}</b> days${S.s3Full?"; it only sends to stores that already hold a full set":""}.`:null,
+     S.scen[4]?`<span class="tag s4">S4</span> Broken set the warehouse can't refill but which sold in the last <b>${S.win}</b> days in 2+ stores of the group: the lower half by stock sends to the upper half.`:null,
+     `Every donor must have the units <b>on the shelf</b> (JIT stock can't be sent) and its last inward must be at least <b>${S.inwDays}</b> days old.`,
+     "In S1–S3 the group's best seller of the style never gives stock.",
+     tri(S.f.dnrCut,"Only donors with a broken set.","Only donors with a full set."), tri(S.f.nrc,"Only NRC donors.","Only non-NRC donors."),
+     !CU && (S.geo.dnrCity||S.geo.dnrClu||S.geo.dnrSt) ? "Donors are limited to the cities / clusters / stores ticked in Donor geography." : null ].filter(Boolean);
+  const rc = [ forced ? "Any picked receiver (sales and STR rules are skipped)." : null,
+     !forced && S.rcvNeedSales ? "Receiver must have sold the style in the last 30 days." : null,
+     !forced && S.rcvStrRule ? "Receiver's sell-through must be higher than the group's for that style." : null,
+     tri(S.f.rcvCut,"Only receivers with a broken set.","Only receivers with a full set."),
+     !CU && (S.geo.rcvCity||S.geo.rcvClu||S.geo.rcvSt) ? "Receivers are limited to the ticked Receiver geography." : null ].filter(Boolean);
+  const pr = [`Products: ${S.cats.size===D.cats.length?"all categories":S.cats.size+" of "+D.cats.length+" categories"}, ${({all:"regular and plus sizes",regular:"regular sizes only",plus:"plus sizes only"})[S.sizeType]}.`,
+     tri(S.f.whCut,"Only styles the warehouse can't refill.","Only styles the warehouse can refill."),
+     tri(S.f.cluCut,"Only styles the group can't form a set of.","Only styles the group can form a set of."),
+     tri(S.f.ecoCut,"Only styles with fewer than 5 sets in stores + WH.","Only styles with 5+ sets in stores + WH.")].filter(Boolean);
+  const li = a=> a.length ? `<ul>${a.map(x=>`<li>${x}</li>`).join("")}</ul>` : "<ul><li>No extra rule.</li></ul>";
+  return `<h4>1. Where</h4><p>${where}</p>
+  <h4>2. Which styles</h4>${li(pr)}
+  <h4>3. Who gives stock (donors)</h4>${li(dn)}
+  <h4>4. Who can receive</h4>${li(rc)}
+  <h4>5. How receivers are ranked</h4><ol><li>Most missing sizes this donor can fill</li><li>Highest size sell-through for those sizes (size sales ÷ (size sales + size stock), last 30 days)</li><li>Nearest store (pincode gap)</li></ol><p>Tie-breaker: the receiver's last-30-day sales of the style. ${CU?"All picked receivers are used.":`Each donor uses its top <b>${A.n}</b> receiver(s).`}</p>
+  <h4>6. How units are split</h4><ol>
+    <li><b>Phase 1 – Fill cut:</b> each broken-set receiver, in rank order, gets only the sizes it is missing, up to 1 set (XS 1 : S 2 : M 3 : L 3 : XL 2 : XXL 1; plus sizes 1 each of 3XL–6XL).</li>
+    <li>${A.strengthen?`<b>Phase 2 – Strengthen:</b> leftover units go to full-set receivers ${forced?"(no extra rule for forced SKUs)":`that sold the SKU in the last 30 days and whose store fill rate is below <b>${A.fillMax}%</b>`}: +1 set each, R1 → R${CU?"N":A.n}, ${A.repeat?"then back to R1, round after round until the donor runs out":"one round only"}.`:"<b>Phase 2 is off:</b> units left after Phase 1 stay with the donor."}</li>
+    <li>Anything that no eligible receiver can take stays with the donor.</li></ol>
+  <h4>7. Limits</h4>${li(caps.map(c=>c[0].toUpperCase()+c.slice(1)+"."))}
+  ${S.f.rcvFull!=="any"?`<p>Only lines where the receiver ${S.f.rcvFull==="yes"?"ends with a full set":"is still broken afterwards"} are kept.</p>`:""}`;
 }
-function customSqlText(){
-  const cs=S.custom, tri=(m,expr)=> m==="any"?null:(m==="yes"?expr:"NOT ("+expr+")");
-  const caps=Object.entries(S.caps).filter(([,c])=>c.on).map(([k,c])=>"--   "+k+" = "+c.v);
-  const forced=!!cs.skus, skuList=forced?[...cs.skus].map(i=>"'"+SK[i].code+"'").join(", "):"";
-  const w=[`BC IN (${[...cs.dnr,...cs.rcv].join(", ")||"-"})`, forced?`SKU IN (${skuList||"-"})`:null,
-    tri(S.f.whCut,"WH_CUT"), tri(S.f.cluCut,"GROUP_CUT"), tri(S.f.ecoCut,"ECOSYSTEM_CUT"),
-    S.cats.size<D.cats.length?"CATEGORY IN ("+[...S.cats].map(i=>"'"+D.cats[i]+"'").join(", ")+")":null,
-    S.sizeType!=="all"?"IS_PLUS = "+(S.sizeType==="plus"?1:0):null].filter(Boolean);
-  const dw=[`BC IN (${[...cs.dnr].join(", ")||"-"})`, "SHELF > 0",
-    forced?null:`(INW_DAYS IS NULL OR INW_DAYS >= ${S.inwDays})`, forced?null:"SALES_RANK > 1  -- S1-S3 only",
-    tri(S.f.dnrCut,"IS_CUT"), tri(S.f.nrc,"IS_NRC")].filter(Boolean);
-  const rw=[`BC IN (${[...cs.rcv].join(", ")||"-"})  -- incl. receivers with zero stock of the SKU`,
-    !forced&&S.rcvNeedSales?"L30 > 0":null, !forced&&S.rcvStrRule?"STR > GROUP_STR  -- over the picked stores, per SKU":null,
-    tri(S.f.rcvCut,"IS_CUT")].filter(Boolean);
-  return `-- IST type      : CUSTOM  | ${cs.mode==="d1"?"1 DONOR -> MANY RECEIVERS":"MANY DONORS -> 1 RECEIVER"}
--- Donor BCs     : ${[...cs.dnr].join(", ")||"none"}
--- Receiver BCs  : ${[...cs.rcv].join(", ")||"none"}
--- SKUs          : ${forced?cs.skus.size+" entered -> FORCED (S5): every picked donor with shelf stock sends; S1-S4 / rank-1 / L30 / STR / inward gates skipped":"none entered -> scenarios "+([1,2,3,4].filter(n=>S.scen[n]).map(n=>"S"+n).join(", ")||"none")}
--- Pool partition: PARTITION BY (SKU_GROUP)  -- picked stores only, no geography
 
-WITH pool AS (
-  SELECT b.*, s.STORE_NAME, 'CUSTOM' AS GRP,
-         ROW_NUMBER() OVER (PARTITION BY b.SKU ORDER BY L30 DESC, ROS DESC, AVAIL DESC) AS SALES_RANK
-  FROM ist_base b JOIN stores s USING (BC)
-  WHERE ${w.join("\n    AND ")}
-),
-donors AS (SELECT * FROM pool WHERE ${dw.join("\n    AND ")}),
-receivers AS (SELECT * FROM pool WHERE ${rw.join("\n    AND ")})
--- Per donor: rank ALL picked receivers by |pincode diff| ASC, STR DESC, ROS DESC, stock DESC
--- Gap-fill ratio XS:1 S:2 M:3 L:3 XL:2 XXL:1 -> R1 2 sets, R2 2 sets, R3+ 1 set${S.remainderR1?", remainder to R1":""}
--- PLUS SKUs: all units to R1
--- Constraints applied after allocation:
-${caps.length?caps.join("\n"):"--   none"}
-${S.f.rcvFull!=="any"?"-- Keep lines where receiver becomes full size = "+S.f.rcvFull.toUpperCase():""}`;
+// ---------- Analysis tab ----------
+function analysisHTML(){
+  const st=OUT_ALL.stats||{fun:{}}, F=st.fun, CU=S.page==="custom";
+  const by=n=> OUT_ALL.filter(l=>l.scn===n);
+  const scs = CU && S.custom.skus ? [5] : [1,2,3,4];
+  const funnel = scs.map(n=>{ const o=by(n);
+    return [`<span class="tag s${n}">S${n}</span> ${SCN[n]}`, fmt(F[n+"_cond"]??F[n+"_ok"]??0), fmt(F[n+"_flt"]??F[n+"_ok"]??0), fmt(F[n+"_shelf"]??F[n+"_ok"]??0),
+      fmt(F[n+"_inw"]??F[n+"_ok"]??0), n===4||n===5?"n/a":fmt(F[n+"_ok"]??0), fmt(new Set(o.map(l=>l.d.st+"#"+l.sk)).size),
+      fmt(new Set(o.map(l=>l.d.st)).size), fmt(new Set(o.map(l=>l.r.st)).size), fmt(sum(o.map(l=>l.qty)))]; });
+  const rk=new Map(); OUT_ALL.forEach(l=>{ const k=l.r.st+"#"+l.sk; const a=rk.get(k)||{cut:l.wasCut,full:false,ph2:false}; a.full=a.full||l.full; a.ph2=a.ph2||l.qty>l.q1; rk.set(k,a); });
+  const vals=[...rk.values()], cutRcv=vals.filter(a=>a.cut), nowFull=cutRcv.filter(a=>a.full).length;
+  const ph=[1,2].map(p=>{ const q=l=> p===1 ? l.q1 : l.qty-l.q1, o=OUT_ALL.filter(l=>q(l)>0); return [`<span class="tag p${p}">${PH[p]}</span>`, fmt(new Set(o.map(l=>l.r.st+"#"+l.sk)).size), fmt(sum(o.map(q)))]; });
+  // geography for the current IST type
+  const gm=new Map(); ST.forEach(s=>{ const g = CU ? "CUSTOM" : groupKey(s); const a=gm.get(g)||{n:0,z:new Set(),single:false}; a.n++; a.z.add(s.zone); if(S.type==="city"&&s.cityN<2) a.single=true; gm.set(g,a); });
+  const geo=[...gm.entries()].sort((a,b)=>b[1].n-a[1].n).map(([g,a])=>[esc(g), [...a.z].join(", "), a.n,
+    a.single? "<span class='warn'>Ignored: single-store city</span>" : a.n<2 ? "<span class='warn'>Ignored: only 1 store</span>" : [...a.z].includes("UNMAPPED") ? "Considered (zone unmapped)" : "Considered"]);
+  const src=[0,0,0,0]; R.forEach(r=> src[r.isrc+1]++);
+  return `<h4>Scenario funnel (current settings)</h4>
+  <p class="note">Store-SKU = one style in one store. Each column keeps only what passed the previous one.</p>
+  ${stbl(["Scenario","Meets condition","Passes donor filters","Has shelf stock","Inward ≥ "+S.inwDays+"d","Not group top seller","Planned donor store-SKUs","Donor stores","Receiver stores","Units"],funnel)}
+  <h4>Cut sizes: before vs after</h4>
+  ${stbl(["Measure","Count"],[["Broken-set store-SKUs in the groups considered (before IST)",fmt(st.cutBefore||0)],
+     ["Broken-set receivers that get stock",fmt(cutRcv.length)],["…of which become a full size set",fmt(nowFull)+" ("+pct(nowFull,cutRcv.length)+")"],
+     ["…still broken after IST",fmt(cutRcv.length-nowFull)],["Full-set receivers strengthened",fmt(vals.filter(a=>!a.cut&&a.ph2).length)],
+     ["Style groups considered / skipped (fewer than 2 stores)",fmt(st.pools||0)+" / "+fmt(st.poolsSmall||0)]])}
+  ${stbl(["Phase","Receiver store-SKUs","Units"],ph)}
+  <h4>Scenarios compared</h4>
+  ${stbl(["","S1","S2","S3","S4"],[
+    ["Donor size set","Broken","Full","Broken","Broken"],["Warehouse can refill?","No (NRC)","Any","Yes","No (NRC)"],
+    ["Donor sales","None in "+S.win+"d","None in "+S.win2+"d","None in "+S.win+"d","Sold in "+S.win+"d"],
+    ["Group top seller protected","Yes","Yes","Yes","No"],["Receivers","Qualified","Qualified","Qualified"+(S.s3Full?", full set only":""),"Upper half by stock of the S4 stores"],
+    ["Goal","Complete broken sets elsewhere","Move dead sets","Move leftover sizes to sellers","Consolidate broken sets into the stronger stores"]],5)}
+  <h4>Inward date source (all store-SKUs)</h4>
+  ${stbl(["Source","Store-SKUs"],[["B2B_JOURNEY last inward",fmt(src[1])],["First order date on first-stock day",fmt(src[2])],["First-stock day (no first order date)",fmt(src[3])],["Unknown (treated as old enough)",fmt(src[0])]])}
+  <h4>Geography (${CU?"Custom":({city:"Within City",cluster:"Within Cluster",inter:"Inter Cluster"})[S.type]})</h4>
+  <div class="tbl" style="max-height:320px">${stbl(["Group","Zone","Stores","Status"],geo,2)}</div>
+  <h4>Formulas</h4>
+  ${stbl(["Term","Formula"],[
+    ["Cut (regular)","NOT ( at least 3 of S/M/L/XL in stock AND at least 4 of XS–XXL in stock ). Stock = shelf + JIT."],
+    ["Cut (plus)","Fewer than 3 of 3XL/4XL/5XL/6XL in stock."],
+    ["WH can refill (pivotal set)","Warehouse S ≥ 3, M ≥ 4, L ≥ 4, XL ≥ 3."],["NRC","Cut AND warehouse can't refill."],
+    ["Group cut","Sum over the group's stores: NOT (S ≥ 3, M ≥ 4, L ≥ 4, XL ≥ 3)."],
+    ["Ecosystem cut","All stores + WH: NOT (S ≥ 15, M ≥ 20, L ≥ 20, XL ≥ 15)."],
+    ["Shelf stock","Store units excluding JIT. Only shelf units can be sent."],
+    ["STR (style)","Last-30-day sales ÷ opening stock 30 days ago (if missing: total sales ÷ (inventory + total sales))."],
+    ["Group STR","Sum of sales ÷ sum of opening stock over the group's stores for the style."],
+    ["Size STR","Size sales (30d) ÷ (size sales + current size stock), over the sizes being sent."],
+    ["ROS","FINAL_ROS from OFFLINE_MASTER (rate of sale)."],
+    ["Fill rate","Store apparel inventory ÷ BASE_STOCK (GS_SHEET3) × 100."],
+    ["Distance","|pincode difference| between the two stores (unknown pincode = neutral)."],
+    ["1 set","XS 1, S 2, M 3, L 3, XL 2, XXL 1 (12 units). Plus: 1 each of 3XL–6XL."],
+    ["Inward date","Last B2B inward; else FIRST_ORDER_DATE on the first day the store had stock of the style; else that first-stock day."],
+    ["No sales in N days","Days since the last offline sale ≥ N (never sold counts as no sales)."],
+    ["Group top seller","Rank 1 in the group by L30 sales, then ROS, then stock."]],1)}`;
 }
 
 // ---------- downloads ----------
@@ -855,12 +1044,11 @@ const fileTag = ()=> S.page==="custom" ? "custom" : S.type;
 $("#dlUpload").onclick=()=> save(`ist_upload_${fileTag()}_${stamp()}.csv`, csv(OUT.map(lineRow).sort((a,b)=>a.dbc-b.dbc||a.rbc-b.rbc||a.code.localeCompare(b.code)), UPLOAD_COLS));
 $("#dlDetail").onclick=()=> save(`ist_detail_${fileTag()}_${stamp()}.csv`, csv(OUT.map(lineRow), COLS));
 $("#page").onclick=e=>{ const b=e.target.closest("button[data-v]"); if(b && b.dataset.v!==S.page) setPage(b.dataset.v); };
-
 $("#tabs").onclick=e=>{ const b=e.target.closest("button[data-t]"); if(!b) return; S.tab=b.dataset.t;
   $("#tabs").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b)); S.sort={col:"qty",dir:-1}; render(); };
 let qt; $("#search").oninput=e=>{ clearTimeout(qt); qt=setTimeout(()=>{ S.q=e.target.value; render(); },200); };
 $("#built").textContent = "Data as of " + D.built + " · " + fmt(R.length) + " store-SKU rows";
-buildControls(); recompute();
+buildControls(); recompute(true);
 </script></body></html>"""
 
 html_out = HTML.replace("__DATA__", data_json.replace("</", "<\\/"))
