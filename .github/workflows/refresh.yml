@@ -2,9 +2,16 @@ name: IST Engine refresh
 
 on:
   schedule:
-    - cron: "30 5 * * *"        # 11:00 IST daily (cron is UTC)
-    - cron: "30 9 * * *"        # 15:00 IST daily
-  workflow_dispatch:            # "Run workflow" button in the Actions tab
+    # Backup only. The exact 11:00 / 15:00 IST runs come from the Cloudflare Worker cron (worker/wrangler.toml),
+    # because GitHub's scheduler is often 10-60 min late. If the Worker already ran this slot, this run skips itself.
+    - cron: "30 5 * * *"        # 11:00 IST (cron is UTC)
+    - cron: "30 9 * * *"        # 15:00 IST
+  workflow_dispatch:            # "Run workflow" button + the Worker's on-time trigger
+    inputs:
+      refresh_only:
+        description: "Data refresh only (skip Worker deploy)"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: ["ist_engine.py", "requirements.txt", "worker/**", ".github/workflows/refresh.yml"]
@@ -24,11 +31,30 @@ env:
   CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
   CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
 
+permissions:
+  contents: read
+  actions: read                 # backup-cron guard lists recent runs
+
 jobs:
   # Checks EVERY secret up front and lists all problems in one go.
   preflight:
     runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
     steps:
+      - name: Skip backup cron if this slot already ran
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip=false
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            since=$(date -u -d '-100 min' +%Y-%m-%dT%H:%M:%SZ)
+            n=$(gh api "repos/${{ github.repository }}/actions/workflows/refresh.yml/runs?created=>$since&per_page=20" \
+                 --jq '[.workflow_runs[] | select(.id != ${{ github.run_id }} and .event != "schedule" and .conclusion != "failure" and .conclusion != "cancelled")] | length')
+            [ "${n:-0}" -gt 0 ] && skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"; echo "skip=$skip"
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
       - run: pip install -q cryptography
@@ -83,9 +109,9 @@ jobs:
           if errs: raise SystemExit("%d problem(s) - fix the secrets above and re-run" % len(errs))
           print("All checks passed")
 
-  deploy-worker:                # push / manual run: (re)deploy the Worker (idempotent); skipped on the daily cron
+  deploy-worker:                # push / manual run: (re)deploy the Worker (idempotent); skipped on cron + Worker-triggered refreshes
     needs: [preflight]
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && inputs.refresh_only != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +121,8 @@ jobs:
         run: |
           id="${CF_KV_NAMESPACE_ID//[[:space:]]/}"
           sed -i -E "s/__KV_NAMESPACE_ID__|PASTE_KV_NAMESPACE_ID_HERE/$id/" worker/wrangler.toml
-          grep -A2 kv_namespaces worker/wrangler.toml
+          sed -i "s#__GH_REPO__#${{ github.repository }}#" worker/wrangler.toml
+          grep -A2 -E "kv_namespaces|\[vars\]" worker/wrangler.toml
       - name: Deploy Worker
         working-directory: worker
         env:
@@ -105,7 +132,7 @@ jobs:
 
   refresh-data:
     needs: [preflight, deploy-worker]
-    if: always() && needs.preflight.result == 'success' && needs.deploy-worker.result != 'failure'
+    if: always() && needs.preflight.result == 'success' && needs.preflight.outputs.skip != 'true' && needs.deploy-worker.result != 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
