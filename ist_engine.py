@@ -60,31 +60,35 @@ EXCL_MARKETPLACES = """'SNITCH - WH - EMIZA','SNITCH - WH - SR','SNITCH - WH - Y
     'SNITCH - WH - GUJARAT','SNITCH - WH - M P','SNITCH - WH - RAJASTHAN',
     'SNITCH - WH - U.P','SNITCH - SNITCH X'"""
 
-# Normalized category from the SKU prefix (new + legacy codes); falls back to NEW_CATEGORY.
+# Category = OFFLINE_MASTER.NEW_CATEGORY as stored (most common value per style).
+# Only when that is blank: SKU-prefix mapping (MP- marketplace copies use their base style code).
+# Still unknown -> left out of IST (counted in Analysis), so there is no OTHERS bucket.
 CATEGORY_CASE = """
     CASE
-      WHEN s REGEXP '^4(MBL).*'                                  THEN 'BELTS'
-      WHEN s REGEXP '^4(MBG).*'                                  THEN 'PLUS TOPWEAR'
-      WHEN s REGEXP '^4(SWT|LSWT|BSWT).*'                        THEN 'SWEATSHIRTS'
-      WHEN s REGEXP '^4(MSS|MSN|SHS|LSHS|BSHS|SFS|LSFS|BSFS).*'  THEN 'SHIRTS'
-      WHEN s REGEXP '^4(SHO).*'                                  THEN 'SHOES'
-      WHEN s REGEXP '^4(MSH|SH|LSH|BSH).*'                       THEN 'SHORTS'
-      WHEN s REGEXP '^4(MST|RN|LRN|BRN|PL|LPL|BPL).*'            THEN 'T-SHIRTS'
-      WHEN s REGEXP '^4(MSR|MTR|TRU).*'                          THEN IFF(s LIKE '4TRU%','INNERWEAR','TROUSERS')
-      WHEN s REGEXP '^4(TR|LTR|BTR|CH|LCH|BCH).*'                THEN 'TROUSERS'
-      WHEN s REGEXP '^4(MVK|MSD|JE|LJE|BJE).*'                   THEN 'JEANS'
-      WHEN s REGEXP '^4(JK|LJK|BJK).*'                           THEN 'JACKETS'
-      WHEN s REGEXP '^4(MSW|SW|LSW|BSW).*'                       THEN 'SWEATERS'
-      WHEN s REGEXP '^4(HD|LHD|BHD).*'                           THEN 'HOODIES'
-      WHEN s REGEXP '^4(OS|LOS|BOS).*'                           THEN 'OVERSHIRT'
-      WHEN s REGEXP '^4(BL|LBL|BBL).*'                           THEN 'BLAZERS'
-      WHEN s REGEXP '^4(CA|LCA|BCA).*'                           THEN 'CARGO PANTS'
-      WHEN s REGEXP '^4(CD|LCD|BCD).*'                           THEN 'COORDS'
-      WHEN s REGEXP '^4(MTP|JO|LJO|BJO).*'                       THEN 'JOGGERS & TRACKPANTS'
-      WHEN s REGEXP '^4(BX).*'                                   THEN 'BOXERS'
-      WHEN s REGEXP '^4(BR).*'                                   THEN 'INNERWEAR'
-      WHEN s REGEXP '^4(PY).*'                                   THEN 'PYJAMAS'
-      ELSE UPPER(NEW_CATEGORY)
+      WHEN b REGEXP '^4(MBL).*'                                  THEN 'BELTS'
+      WHEN b REGEXP '^4(MBG).*'                                  THEN 'PLUS TOPWEAR'
+      WHEN b REGEXP '^4(SWT|LSWT|BSWT).*'                        THEN 'SWEATSHIRTS'
+      WHEN b REGEXP '^4(MSS|MSN|SHS|LSHS|BSHS|SFS|LSFS|BSFS).*'  THEN 'SHIRTS'
+      WHEN b REGEXP '^4(SHO).*'                                  THEN 'SHOES'
+      WHEN b REGEXP '^4(MSH|SH|LSH|BSH).*'                       THEN 'SHORTS'
+      WHEN b REGEXP '^4(MST|RN|LRN|BRN|PL|LPL|BPL).*'            THEN 'T-SHIRTS'
+      WHEN b REGEXP '^4(MSR|MTR|TRU).*'                          THEN IFF(b LIKE '4TRU%','INNERWEAR','TROUSERS')
+      WHEN b REGEXP '^4(TR|LTR|BTR|CH|LCH|BCH).*'                THEN 'TROUSERS'
+      WHEN b REGEXP '^4(MVK|MSD|JE|LJE|BJE).*'                   THEN 'JEANS'
+      WHEN b REGEXP '^4(JK|LJK|BJK).*'                           THEN 'JACKETS'
+      WHEN b REGEXP '^4(MSW|SW|LSW|BSW).*'                       THEN 'SWEATERS'
+      WHEN b REGEXP '^4(HD|LHD|BHD).*'                           THEN 'HOODIES'
+      WHEN b REGEXP '^4(MOS).*'                                  THEN 'OVERSHIRT'
+      WHEN b REGEXP '^4(MSK).*'                                  THEN 'JACKETS'
+      WHEN b REGEXP '^4(OS|LOS|BOS).*'                           THEN 'OVERSHIRT'
+      WHEN b REGEXP '^4(BL|LBL|BBL).*'                           THEN 'BLAZERS'
+      WHEN b REGEXP '^4(CA|LCA|BCA).*'                           THEN 'CARGO PANTS'
+      WHEN b REGEXP '^4(CD|LCD|BCD).*'                           THEN 'COORDS'
+      WHEN b REGEXP '^4(MTP|JO|LJO|BJO).*'                       THEN 'JOGGERS & TRACKPANTS'
+      WHEN b REGEXP '^4(BX).*'                                   THEN 'BOXERS'
+      WHEN b REGEXP '^4(BR).*'                                   THEN 'INNERWEAR'
+      WHEN b REGEXP '^4(PY).*'                                   THEN 'PYJAMAS'
+      ELSE NULL
     END"""
 
 PLUS_RE = "^(4MBG|4BRN|4BPL|4BTR|4BCH|4BJE|4BJK|4BSW|4BHD|4BOS|4BSHS|4BSFS|4BSH|4BBL|4BCA|4BSWT|4BCD|4BJO).*"
@@ -99,13 +103,13 @@ opening_inv AS (            -- stock ~30 days ago (STR denominator)
       AND BRANCH_CODE NOT IN ({EXCL_BRANCHES})
     GROUP BY 1,2
 ),
-inward AS (                 -- last inward per SKU/store (B2B SKU has a size suffix)
-    SELECT UPPER(REGEXP_REPLACE(SKU,'-[^-]+$','')) SKU_GROUP, UPPER(TRIM(FINAL_STORE)) STORE,
-           MAX(INWARDED_DATE) LAST_INW
+inward AS (                 -- FIRST (oldest) B2B inward per SKU/store; B2B SKU has a size suffix.
+    SELECT UPPER(REGEXP_REPLACE(SKU,'-[^-]+$','')) SKU_GROUP, UPPER(TRIM(FINAL_STORE)) STORE,   -- replen inwards also land here,
+           MIN(INWARDED_DATE) FIRST_INW                                                       -- so MAX would reset on every replen
     FROM SNITCH_DB.MAPLEMONK.B2B_JOURNEY WHERE INWARDED_DATE IS NOT NULL GROUP BY 1,2
 ),
--- inward fallback (B2B_JOURNEY only holds ~60 days): the day the store first had stock of the style
--- -> take FIRST_ORDER_DATE on that day's row; if blank, that first-stock date itself
+-- B2B_JOURNEY holds ~60 days only, so also take the first day the store had stock of the style
+-- (daily report, from Dec 2024) and FIRST_ORDER_DATE; inward date = the OLDEST of the three
 first_inv AS (
     SELECT UPPER(SKU_GROUP) SKU_GROUP, BRANCH_CODE::INT BC, MIN(DATE) FIRST_INV_DT
     FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER_DAILY_REPORT_1
@@ -147,11 +151,17 @@ om AS (
       AND UPPER(COALESCE(om.NEW_CATEGORY,'')) NOT IN ('ACCESSORIES','BAGS','BELTS','LUGGAGE','PERFUMES','SHOES','SUNGLASSES')
       AND UPPER(om.SKU_GROUP) NOT IN (SELECT DISTINCT UPPER(SKU_GROUP) FROM SNITCH_DB.MAPLEMONK.LOGIC_FINAL_ITEM_MASTER
                                       WHERE CATEGORY ILIKE 'NON%TRADING%' AND SKU_GROUP IS NOT NULL)
+),
+style_cat AS (              -- one category per style: master value first, prefix only if blank
+    SELECT s, COALESCE(nc, {CATEGORY_CASE}) CATEGORY
+    FROM (SELECT s, MODE(UPPER(NULLIF(TRIM(NEW_CATEGORY),''))) nc,
+                 CASE WHEN s LIKE 'MP-4%' THEN SUBSTR(s,4) WHEN s LIKE 'MP-%' THEN '4M'||SUBSTR(s,4) ELSE s END b
+          FROM om GROUP BY 1)
 )
 SELECT
     om.BRANCH_CODE::INT                                   AS BC,
     om.s                                                  AS SKU,
-    {CATEGORY_CASE}                                       AS CATEGORY,
+    sc.CATEGORY                                           AS CATEGORY,
     IFF(REGEXP_LIKE(om.s,'{PLUS_RE}'),1,0)                AS IS_PLUS,
     COALESCE(om.XS_UNITS,0) +COALESCE(om.JIT_XS_UNITS,0)  AS U_XS,
     COALESCE(om.S_UNITS,0)  +COALESCE(om.JIT_S_UNITS,0)   AS U_S,
@@ -176,11 +186,17 @@ SELECT
         COALESCE(om.INVENTORY,0)+COALESCE(om.TOTAL_SALES,0)) AS STR_DEN,
     IFF(COALESCE(oi.OPEN_INV,0)>0, COALESCE(om.SALES_LAST_30_DAYS,0),
         COALESCE(om.TOTAL_SALES,0))                       AS STR_NUM,
-    DATEDIFF(DAY, COALESCE(i.LAST_INW, fo.FIRST_ORDER_DT, fo.FIRST_INV_DT), CURRENT_DATE()) AS INW_DAYS,
-    CASE WHEN i.LAST_INW IS NOT NULL THEN 0 WHEN fo.FIRST_ORDER_DT IS NOT NULL THEN 1
-         WHEN fo.FIRST_INV_DT IS NOT NULL THEN 2 ELSE -1 END AS INW_SRC,
+    IFF(i.FIRST_INW IS NULL AND fo.FIRST_INV_DT IS NULL AND fo.FIRST_ORDER_DT IS NULL, NULL,
+        DATEDIFF(DAY, LEAST(COALESCE(i.FIRST_INW::DATE, '9999-12-31'::DATE), COALESCE(fo.FIRST_INV_DT, '9999-12-31'::DATE),
+                            COALESCE(fo.FIRST_ORDER_DT, '9999-12-31'::DATE)), CURRENT_DATE())) AS INW_DAYS,
+    -- which source gave the oldest date: 0 B2B first inward, 1 first order date, 2 first-stock day, -1 none
+    CASE WHEN i.FIRST_INW IS NULL AND fo.FIRST_INV_DT IS NULL AND fo.FIRST_ORDER_DT IS NULL THEN -1
+         WHEN i.FIRST_INW IS NOT NULL AND i.FIRST_INW::DATE <= LEAST(COALESCE(fo.FIRST_INV_DT,'9999-12-31'), COALESCE(fo.FIRST_ORDER_DT,'9999-12-31')) THEN 0
+         WHEN fo.FIRST_ORDER_DT IS NOT NULL AND fo.FIRST_ORDER_DT <= COALESCE(fo.FIRST_INV_DT,'9999-12-31') THEN 1
+         ELSE 2 END                                       AS INW_SRC,
     DATEDIFF(DAY, ls.LAST_SALE, CURRENT_DATE())           AS LAST_SALE_DAYS
 FROM om
+JOIN style_cat sc        ON sc.s = om.s
 LEFT JOIN opening_inv oi ON oi.SKU_GROUP=om.s AND oi.BC=om.BRANCH_CODE::INT
 LEFT JOIN inward i       ON i.SKU_GROUP=om.s AND i.STORE=UPPER(TRIM(om.MARKETPLACE_MAPPED))
 LEFT JOIN first_order fo ON fo.SKU_GROUP=om.s AND fo.BC=om.BRANCH_CODE::INT
@@ -220,7 +236,10 @@ SELECT om.BRANCH_CODE::INT BC,
        ANY_VALUE(sc.STORES_IN_CLUSTER)                        CITY_STORES,
        ANY_VALUE(COALESCE(NULLIF(om.CLUSTER,'None'), z.CLUSTER_NAME)) STATE_CLUSTER,
        ANY_VALUE(UPPER(z.ZONE))                               ZONE,
-       ANY_VALUE(COALESCE(sc.PIN_CODE, 0))                    PINCODE
+       ANY_VALUE(COALESCE(sc.PIN_CODE, 0))                    PINCODE,
+       -- ownership model is the 2nd token of the store name: SNITCH - COCO - JAYANAGAR
+       ANY_VALUE(UPPER(TRIM(SPLIT_PART(om.MARKETPLACE_MAPPED,'-',2)))) STORE_TYPE,
+       MODE(UPPER(TRIM(NULLIF(om.STATE,''))))                 STATE
 FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER om
 LEFT JOIN SNITCH_DB.MAPLEMONK.STORE_ZONE_MAP z  ON z.BRANCH_CODE::INT = om.BRANCH_CODE::INT
 LEFT JOIN SNITCH_DB.MAPLEMONK.STORE_CLUSTERS sc ON TRY_TO_NUMBER(sc.BRANCH_CODE) = om.BRANCH_CODE::INT
@@ -282,6 +301,11 @@ finally:
     ctx.close()
 EXCL_CATS = {'ACCESSORIES','BAGS','BELTS','LUGGAGE','PERFUMES','SHOES','SUNGLASSES'}
 df_base = df_base[~df_base["CATEGORY"].isin(EXCL_CATS)].reset_index(drop=True)   # prefix-derived category too
+_nocat = df_base["CATEGORY"].isna()
+uncat = {"styles": int(df_base.loc[_nocat, "SKU"].nunique()), "rows": int(_nocat.sum()),
+         "eg": sorted(df_base.loc[_nocat, "SKU"].unique().tolist())[:30]}
+df_base = df_base[~_nocat].reset_index(drop=True)          # no category anywhere -> not planned (shown in Analysis)
+print("  uncategorised styles left out: %d" % uncat["styles"])
 print("  base rows: %d | stores: %d | wh skus: %d" % (len(df_base), len(df_store), len(df_wh)))
 
 # ============================
@@ -294,17 +318,19 @@ def _i(v):
 
 df_store = df_store[df_store["BC"].isin(df_base["BC"].unique())].sort_values("BC").reset_index(drop=True)
 st_idx = {int(b): i for i, b in enumerate(df_store["BC"])}
+STORE_TYPES = {"COCO", "FOCO", "FICO", "COFO", "FOFO"}
 fill = {}                      # BC -> fill rate % (apparel inventory / base stock); missing = unknown
 for r in df_fill.itertuples():
     inv, base = float(r.INV or 0), float(r.BASE_STOCK) if r.BASE_STOCK is not None and not pd.isna(r.BASE_STOCK) else 0
     if base > 0:
         fill[int(r.BC)] = int(round(inv * 100 / base))
 stores = [[_i(r.BC), _s(r.STORE_NAME), _s(r.CITY_CLUSTER) or ("BC%d" % r.BC), _i(r.CITY_STORES),
-           _s(r.STATE_CLUSTER) or "UNMAPPED", _s(r.ZONE) or "UNMAPPED", _i(r.PINCODE), fill.get(int(r.BC), -1)]
+           _s(r.STATE_CLUSTER) or "UNMAPPED", _s(r.ZONE) or "UNMAPPED", _i(r.PINCODE), fill.get(int(r.BC), -1),
+           _s(r.STORE_TYPE) if _s(r.STORE_TYPE) in STORE_TYPES else "UNKNOWN", _s(r.STATE) or "UNKNOWN"]
           for r in df_store.itertuples()]
 
 wh = {r.SKU: r for r in df_wh.itertuples()}
-cats = sorted(df_base["CATEGORY"].fillna("OTHERS").unique().tolist())
+cats = sorted(df_base["CATEGORY"].unique().tolist())
 cat_idx = {c: i for i, c in enumerate(cats)}
 sku_list = sorted(df_base["SKU"].unique().tolist())
 sku_idx = {s: i for i, s in enumerate(sku_list)}
@@ -312,7 +338,7 @@ first = df_base.drop_duplicates("SKU").set_index("SKU")
 skus = []
 for s in sku_list:
     w = wh.get(s)
-    skus.append([s, cat_idx[first.at[s, "CATEGORY"] or "OTHERS"], _i(first.at[s, "IS_PLUS"]),
+    skus.append([s, cat_idx[first.at[s, "CATEGORY"]], _i(first.at[s, "IS_PLUS"]),
                  _i(w.NUMERIC_SIZES) if w is not None else 0,
                  _i(w.WH_S) if w is not None else 0, _i(w.WH_M) if w is not None else 0,
                  _i(w.WH_L) if w is not None else 0, _i(w.WH_XL) if w is not None else 0])
@@ -342,7 +368,7 @@ for r in df_base.itertuples(index=False):
                  _days(d["LAST_SALE_DAYS"]), _i(d["INW_SRC"]),
                  size_sales.get((int(d["BC"]), d["SKU"]), 0)])
 
-payload = {"stores": stores, "skus": skus, "cats": cats, "rows": rows,
+payload = {"stores": stores, "skus": skus, "cats": cats, "rows": rows, "uncat": uncat,
            "built": datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")}
 data_json = json.dumps(payload, separators=(",", ":"))
 
@@ -450,7 +476,35 @@ const SCN_TIP = {
   5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped."};
 const PH = {1:"Fill cut",2:"Strengthen",3:"Fill cut + Strengthen"};
 const phOf = l=> l.q1===l.qty ? 1 : l.q1===0 ? 2 : 3;      // a merged row can hold both phases
-const ST = D.stores.map(s=>({bc:s[0],name:s[1],city:s[2],cityN:s[3],clu:s[4],zone:s[5],pin:s[6],fill:s[7]??-1}));
+const ST = D.stores.map(s=>({bc:s[0],name:s[1],city:s[2],cityN:s[3],clu:s[4],zone:s[5],pin:s[6],fill:s[7]??-1,type:s[8]||"UNKNOWN",state:s[9]||"UNKNOWN"}));
+// ---------- store ownership types ----------
+// CO = company operated (company bills the end customer): COCO, FOCO, FICO. FO = franchise operated: COFO, FOFO.
+const TYPES = ["COCO","FOCO","COFO","FOFO"];
+const coOp = t=> t==="COCO"||t==="FOCO"||t==="FICO";
+const tNorm = t=> t==="FICO" ? "FOCO" : t;                       // FICO is treated like FOCO (same billing)
+const pairKeyT = (a,b)=>{ const x=tNorm(a), y=tNorm(b); return TYPES.indexOf(x)<=TYPES.indexOf(y) ? x+"-"+y : y+"-"+x; };
+// difficulty: 1 COCO-COCO | 2 company-operated pair | 3 company-operated -> franchise-operated | 4 franchise-operated donor
+const xferLevel = (dt,rt)=> dt==="UNKNOWN"||rt==="UNKNOWN" ? 0 : dt==="COCO"&&rt==="COCO" ? 1 : coOp(dt)&&coOp(rt) ? 2 : coOp(dt) ? 3 : 4;
+const PAIRS = (()=>{ const a=[]; TYPES.forEach((x,i)=>TYPES.slice(i).forEach(y=>a.push(x+"-"+y))); return a; })();
+// a pair type's group = its hardest direction, so unticking a group never leaves the harder way open
+const pairLevel = k=>{ const [x,y]=k.split("-"); return Math.max(xferLevel(x,y), xferLevel(y,x)); };
+const LEVEL = {0:"Unknown store type",1:"1 · Easy",2:"2 · Moderate",3:"3 · Difficult",4:"4 · Very difficult"};
+const sameState = (a,b)=> a.state!=="UNKNOWN" && a.state===b.state;
+const stateKnown = (a,b)=> a.state!=="UNKNOWN" && b.state!=="UNKNOWN";
+const ssLbl = (a,b)=> !stateKnown(a,b) ? "Unknown" : sameState(a,b) ? "Yes" : "No";
+function xferDoc(d,r){                                           // compliance treatment for one store pair
+  if(!stateKnown(d,r)) return "Store state unknown - check same-state vs inter-state treatment manually";
+  const lv=xferLevel(d.type,r.type), ss=sameState(d,r), eway="E-way bill if goods > ₹50,000";
+  if(lv===1) return ss ? "Delivery Challan @ COGS+25%, no GST impact; "+eway : "Tax invoice @ COGS+25% + E-invoice; "+eway;
+  if(lv===2) return ss ? "Delivery Challan @ COGS, no GST impact; "+eway : "Tax invoice @ COGS+25% + E-invoice; "+eway;
+  if(lv===3) return ss ? "Tax invoice Brand → Franchise @ agreed billing value (e.g. MRP-18% / MRP-35%)"
+                       : "Tax invoice Brand → Brand (receiver state) @ Cost+25%, then Brand → Franchise @ agreed billing value";
+  if(lv===4){ const pr="Purchase return Franchise → Brand in the purchase state (Brand CN, Franchise DN)";
+    const tail = coOp(r.type) ? "" : ss ? ", then Brand → Franchise tax invoice @ agreed billing value"
+                                        : ", Brand → Brand (receiver state) @ Cost+25%, then Brand → Franchise @ agreed billing value";
+    return pr + (coOp(r.type) && !ss ? ", then Brand → Brand (receiver state) @ Cost+25%" : "") + tail; }
+  return "Store type unknown - check manually";
+}
 const SK = D.skus.map(s=>({code:s[0],cat:s[1],plus:s[2],num:s[3],wh:[s[4],s[5],s[6],s[7]]}));
 // rows: [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf, lastSaleDays, inwSrc, sizeSales30]
 const R = D.rows.map(r=>({st:r[0],sk:r[1],u:r.slice(2,12),l30:r[12],l90:r[13],ros:r[14]/1000,
@@ -472,11 +526,12 @@ const mkState = page=>({
   f:{whCut:"any", cluCut:"any", ecoCut:"any", dnrCut:"any", rcvCut:"any", rcvFull:"any", nrc:"any"},
   rcvStrRule:true, rcvNeedSales:true, s3Full:false,
   alloc:{n:3, repeat:true, strengthen:true, fillMax:115},
-  caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, styleMin:{on:false,v:3},
+  ptypes:new Set([...PAIRS,"UNKNOWN"]),                     // allowed store-type pairs (all by default)
+  caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, laneMax:{on:false,v:200}, laneRows:{on:false,v:2}, styleMin:{on:false,v:3},
         lineMin:{on:false,v:1}, lineMax:{on:false,v:10}, skuMax:{on:false,v:20}, rcvMaxUnits:{on:false,v:300}},
   cats:new Set(D.cats.map((_,i)=>i)), sizeType:"all",
   geo:{dnrCity:null,dnrClu:null,dnrSt:null,rcvCity:null,rcvClu:null,rcvSt:null},   // null = all
-  rf:{scn:"",ph:"",cat:"",grp:"",dnr:"",rcv:"",size:"",rank:""},
+  rf:{scn:"",ph:"",cat:"",grp:"",dnr:"",rcv:"",size:"",rank:"",lvl:""},
   tab:"lines", q:"", sort:{col:"qty",dir:-1}
 });
 let SA = mkState("auto"), SC = mkState("custom"), S = SA;
@@ -493,6 +548,7 @@ const noSale = (r,w)=> r.lsd<0 || r.lsd>=w;                  // no offline sale 
 const sizeLblI = (sk,i)=> i<6 && sk.num ? NUMSZ[i] : SZ[i];
 const sizeCode = (sk,i)=> sk.code + "-" + sizeLblI(sk,i);
 const groupKey = st=>{ const g = S.type==="city" ? st.city : S.type==="cluster" ? st.clu : "PAN INDIA"; return S.crossZone ? g : g + " | " + st.zone; };
+const pairOk = (a,b)=> a.type==="UNKNOWN"||b.type==="UNKNOWN" ? S.ptypes.has("UNKNOWN") : S.ptypes.has(pairKeyT(a.type,b.type));
 const dist = (a,b)=>{ const x=ST[a.st].pin, y=ST[b.st].pin; return x&&y ? Math.abs(x-y) : 50000; };
 const fmt = n=>Number(n).toLocaleString("en-IN");
 const pct = (a,b)=> b ? Math.round(a*100/b)+"%" : "-";
@@ -505,15 +561,13 @@ const ECO = (()=>{ const t = SK.map(()=>[0,0,0,0]);
 // ENGINE
 // ============================================================
 function run(){
-  const CU = S.page==="custom", cs = S.custom, A = S.alloc;
-  const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0};
-  const fi = k=> stats.fun[k]=(stats.fun[k]||0)+1;
-  const done = out=>{ out.stats=stats; return out; };
-  if(CU && !csReady()) return done([]);
+  const CU = S.page==="custom", cs = S.custom, A = S.alloc, C = S.caps;
   const forced = CU && !!cs.skus;                 // SKUs entered -> plan them between the picked stores (S5)
   const N = CU ? Infinity : A.n;                  // receivers per donor
   const dnrStOk = st=> CU ? cs.dnr.has(st.bc) : geoOk(st,"dnr");
   const rcvStOk = st=> CU ? cs.rcv.has(st.bc) : geoOk(st,"rcv");
+  const empty = ()=> Object.assign([], {stats:{fun:{}, cutBefore:0, pools:0, poolsSmall:0, passes:0, blocked:0, typeBlocked:0}});
+  if(CU && !csReady()) return empty();
 
   // 1) pool rows by (group, sku)
   const pools = new Map();
@@ -534,130 +588,154 @@ function run(){
     cs.rcv.forEach(bc=>{ const i=STIDX.get(bc); if(i!==undefined && !have.has(i)) p.rows.push(blankRow(i,p.sk)); });
   }
 
-  const lines = [];
-  const live = new Map();     // live receiver stock per (store,sku): later donors see earlier fills
-  const liveU = r=>{ const k=r.st+"#"+r.sk; let v=live.get(k); if(!v){ v=r.u.slice(); live.set(k,v);} return v; };
+  // 2) one full planning pass. blk = store pairs / pair-styles / pair-lines blocked by min rules of earlier passes.
+  //    Max caps are enforced while giving, so units over a cap flow on to the next ranked receiver.
+  const plan = blk=>{
+    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0};
+    const fi = k=> stats.fun[k]=(stats.fun[k]||0)+1;
+    const lines = [];
+    const live = new Map();     // live receiver stock per (store,sku): later donors see earlier fills
+    const liveU = r=>{ const k=r.st+"#"+r.sk; let v=live.get(k); if(!v){ v=r.u.slice(); live.set(k,v);} return v; };
+    const cnt = new Map(), add = (k,q)=> cnt.set(k,(cnt.get(k)||0)+q), got = k=> cnt.get(k)||0;
+    const room = (d,r,sk,i)=>{ let m = Infinity;            // units still allowed on this donor -> receiver -> size
+      if(C.lineMax.on)     m = Math.min(m, C.lineMax.v     - got("L|"+d+"|"+r+"|"+sk+"|"+i));
+      if(C.skuMax.on)      m = Math.min(m, C.skuMax.v      - got("K|"+r+"|"+sk));
+      if(C.rcvMaxUnits.on) m = Math.min(m, C.rcvMaxUnits.v - got("R|"+r));
+      if(C.laneMax.on)     m = Math.min(m, C.laneMax.v     - got("P|"+d+"|"+r));
+      return Math.max(0, m); };
 
-  for(const p of pools.values()){
-    if(p.rows.length < 2){ stats.poolsSmall++; continue; }
-    const sk = SK[p.sk], plus = !!sk.plus, repl = whRepl(sk), SET = plus ? SETP : SET1;
-    const gs=[0,0,0,0]; p.rows.forEach(r=>{ for(let i=0;i<4;i++) gs[i]+=r.u[i+1]; });
-    const grpCut = !(gs[0]>=3 && gs[1]>=4 && gs[2]>=4 && gs[3]>=3);
-    if(!triOk(S.f.whCut, !repl) || !triOk(S.f.cluCut, grpCut) || !triOk(S.f.ecoCut, ECO[p.sk])) continue;
-    stats.pools++;
-    p.rows.forEach(r=>{ r.cut = isCutU(r.u, plus); r.nrc = r.cut && !repl; if(r.cut && !r.blank) stats.cutBefore++; });
-    p.rows.slice().sort((a,b)=> b.l30-a.l30 || b.ros-a.ros || b.avail-a.avail || ST[a.st].name.localeCompare(ST[b.st].name))
-      .forEach((r,i)=> r.srank=i+1);
-    const netStr = sum(p.rows.map(r=>r.sn)) / (sum(p.rows.map(r=>r.sd)) || 1);
-    const inwOk = r=> r.inw<0 || r.inw >= S.inwDays;
-    const dnrBase = r=> dnrStOk(ST[r.st]) && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc);
-    const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut);
-    const qualified = forced ? p.rows.filter(rcvBase)
-      : p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
+    for(const p of pools.values()){
+      if(p.rows.length < 2){ stats.poolsSmall++; continue; }
+      const sk = SK[p.sk], plus = !!sk.plus, repl = whRepl(sk), SET = plus ? SETP : SET1;
+      const gs=[0,0,0,0]; p.rows.forEach(r=>{ for(let i=0;i<4;i++) gs[i]+=r.u[i+1]; });
+      const grpCut = !(gs[0]>=3 && gs[1]>=4 && gs[2]>=4 && gs[3]>=3);
+      if(!triOk(S.f.whCut, !repl) || !triOk(S.f.cluCut, grpCut) || !triOk(S.f.ecoCut, ECO[p.sk])) continue;
+      stats.pools++;
+      p.rows.forEach(r=>{ r.cut = isCutU(r.u, plus); r.nrc = r.cut && !repl; if(r.cut && !r.blank) stats.cutBefore++; });
+      // style-level store rank: sell-through first (then L30, ROS, stock)
+      p.rows.slice().sort((a,b)=> b.str-a.str || b.l30-a.l30 || b.ros-a.ros || b.avail-a.avail || ST[a.st].name.localeCompare(ST[b.st].name))
+        .forEach((r,i)=> r.srank=i+1);
+      const netStr = sum(p.rows.map(r=>r.sn)) / (sum(p.rows.map(r=>r.sd)) || 1);
+      const inwOk = r=> r.inw<0 || r.inw >= S.inwDays;
+      const dnrBase = r=> dnrStOk(ST[r.st]) && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc);
+      const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut);
+      const qualified = forced ? p.rows.filter(rcvBase)
+        : p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
 
-    // 2) donors per scenario (each donor gets one scenario)
-    const jobs = [];
-    if(forced){
-      for(const d of p.rows) if(d.shelf>0 && dnrBase(d)){ fi("5_ok"); jobs.push({scn:5,d,pool:qualified}); }
-    } else {
-      for(const d of p.rows){
-        if(d.blank) continue;
-        const s = S.scen[1] && d.cut && d.nrc && noSale(d,S.win) ? 1
-                : S.scen[2] && !d.cut && noSale(d,S.win2) ? 2
-                : S.scen[3] && d.cut && !d.nrc && noSale(d,S.win) ? 3 : 0;
-        if(!s) continue;
-        fi(s+"_cond"); if(!dnrBase(d)) continue;
-        fi(s+"_flt");  if(!(d.shelf>0)) continue;
-        fi(s+"_shelf"); if(!inwOk(d)) continue;
-        fi(s+"_inw");  if(d.srank===1) continue;
-        fi(s+"_ok");
-        jobs.push({scn:s, d, pool: s===3 && S.s3Full ? qualified.filter(r=>!r.cut) : qualified});
+      // donors per scenario (each donor gets one scenario)
+      const jobs = [];
+      if(forced){
+        for(const d of p.rows) if(d.shelf>0 && dnrBase(d)){ fi("5_ok"); jobs.push({scn:5,d,pool:qualified}); }
+      } else {
+        for(const d of p.rows){
+          if(d.blank) continue;
+          const s = S.scen[1] && d.cut && d.nrc && noSale(d,S.win) ? 1
+                  : S.scen[2] && !d.cut && noSale(d,S.win2) ? 2
+                  : S.scen[3] && d.cut && !d.nrc && noSale(d,S.win) ? 3 : 0;
+          if(!s) continue;
+          fi(s+"_cond"); if(!dnrBase(d)) continue;
+          fi(s+"_flt");  if(!(d.shelf>0)) continue;
+          fi(s+"_shelf"); if(!inwOk(d)) continue;
+          fi(s+"_inw");  if(d.srank===1) continue;
+          fi(s+"_ok");
+          jobs.push({scn:s, d, pool: s===3 && S.s3Full ? qualified.filter(r=>!r.cut) : qualified});
+        }
+        if(S.scen[4]){       // still-selling NRC cut stores: top half by stock receive, bottom half donate
+          const pool4 = p.rows.filter(r=> !r.blank && r.cut && r.nrc && !noSale(r,S.win) && r.avail>0 && inwOk(r))
+            .sort((a,b)=> b.avail-a.avail || b.l30-a.l30 || ST[a.st].name.localeCompare(ST[b.st].name));
+          if(pool4.length>=2){
+            const half = Math.ceil(pool4.length*0.5), rc4 = pool4.slice(0,half).filter(rcvBase);
+            pool4.slice(half).forEach(d=>{ fi("4_cond"); if(dnrBase(d)){ fi("4_flt"); if(d.shelf>0){ fi("4_shelf"); fi("4_inw"); fi("4_ok"); jobs.push({scn:4,d,pool:rc4}); } } });
+          }
+        }
       }
-      if(S.scen[4]){       // still-selling NRC cut stores: top half by stock receive, bottom half donate
-        const pool4 = p.rows.filter(r=> !r.blank && r.cut && r.nrc && !noSale(r,S.win) && r.avail>0 && inwOk(r))
-          .sort((a,b)=> b.avail-a.avail || b.l30-a.l30 || ST[a.st].name.localeCompare(ST[b.st].name));
-        if(pool4.length>=2){
-          const half = Math.ceil(pool4.length*0.5), rc4 = pool4.slice(0,half).filter(rcvBase);
-          pool4.slice(half).forEach(d=>{ fi("4_cond"); if(dnrBase(d)){ fi("4_flt"); if(d.shelf>0){ fi("4_shelf"); fi("4_inw"); fi("4_ok"); jobs.push({scn:4,d,pool:rc4}); } } });
+      if(!jobs.length) continue;
+      jobs.sort((a,b)=> a.scn-b.scn || b.d.shelf-a.d.shelf);
+
+      // allocation
+      jobs.forEach(j=>{ j.left=j.d.p.slice(); j.used=[]; });
+      const give = (j,rc,i,q,ph)=>{
+        const d=j.d.st, r=rc.st;
+        if(blk.line.has(d+"|"+r+"|"+p.sk+"|"+i)) return 0;
+        q = Math.min(q, j.left[i], room(d,r,p.sk,i)); if(q<=0) return 0;
+        j.left[i]-=q; liveU(rc)[i]+=q;
+        add("L|"+d+"|"+r+"|"+p.sk+"|"+i,q); add("K|"+r+"|"+p.sk,q); add("R|"+r,q); add("P|"+d+"|"+r,q);
+        let k=j.used.indexOf(rc); if(k<0){ j.used.push(rc); k=j.used.length-1; }
+        lines.push({scn:j.scn,ph,g:p.g,sk:p.sk,i,qty:q,d:j.d,r:rc,rank:k+1}); return q; };
+      // ranking: 1) missing sizes this donor can fill  2) size ROS of those sizes (30d size sales / 30)
+      //          3) distance | tie: style STR, then L30
+      const sizeRos = (r,idx)=>{ let s=0; idx.forEach(i=>{ s += r.zs ? r.zs[i] : 0; }); return s/30; };
+      const rank = (j,list,fillMode)=> list.map(r=>{ const cur=liveU(r), idx=[];
+          for(let i=0;i<10;i++) if(SET[i] && j.left[i]>0 && (!fillMode || cur[i]<SET[i])) idx.push(i);
+          return {r, n: fillMode?idx.length:0, s:sizeRos(r,idx), dd:dist(j.d,r)}; })
+        .filter(x=> !fillMode || x.n>0)
+        .sort((a,b)=> b.n-a.n || b.s-a.s || a.dd-b.dd || b.r.str-a.r.str || b.r.l30-a.r.l30).map(x=>x.r);
+      const other = (j,r)=>{ if(r===j.d || r.st===j.d.st) return false;
+        if(!pairOk(ST[j.d.st], ST[r.st])){ stats.typeBlocked++; return false; }
+        const k=j.d.st+"|"+r.st; return !blk.lane.has(k) && !blk.style.has(k+"|"+p.sk); };
+
+      // Phase 1 - fill cut: top each cut receiver up to 1 set with the sizes it is missing
+      for(const j of jobs){
+        const cand = rank(j, j.pool.filter(r=> other(j,r) && isCutU(liveU(r),plus)), true).slice(0, N);
+        for(const rc of cand){ const cur=liveU(rc); for(let i=0;i<10;i++) if(SET[i]) give(j,rc,i, Math.max(0,SET[i]-cur[i]), 1); }
+      }
+      // Phase 2 - strengthen: +1 set per receiver per round, R1..RN, back to R1 until the donor runs out
+      if(A.strengthen) for(const j of jobs){
+        if(!sum(j.left)) continue;
+        const ok = r=> other(j,r) && !isCutU(liveU(r),plus) && (forced || (r.l30>0 && (ST[r.st].fill<0 || ST[r.st].fill < A.fillMax)));
+        const keep = j.used.filter(ok);
+        const fresh = rank(j, j.pool.filter(r=> ok(r) && !j.used.includes(r)), false).slice(0, Math.max(0, N - j.used.length));
+        const list = [...keep, ...fresh]; if(!list.length) continue;
+        const lvl = list.map(r=>{ const cur=liveU(r); let m=Infinity; for(let i=0;i<10;i++) if(SET[i]) m=Math.min(m, Math.floor(cur[i]/SET[i])); return m; });
+        const rounds = A.repeat ? 500 : 1;
+        for(let t=1; t<=rounds; t++){
+          let moved = 0;
+          list.forEach((rc,ri)=>{ const cur=liveU(rc);
+            for(let i=0;i<10;i++) if(SET[i]) moved += give(j,rc,i, Math.max(0,(lvl[ri]+t)*SET[i]-cur[i]), 2); });
+          if(!moved || !j.left.some((v,i)=> v>0 && SET[i])) break;     // nothing fits any more (caps) or donor empty
         }
       }
     }
-    if(!jobs.length) continue;
-    jobs.sort((a,b)=> a.scn-b.scn || b.d.shelf-a.d.shelf);
+    // merge duplicate (donor, receiver, sku, size) lines: one upload row, q1 keeps the Fill-cut part
+    const mg = new Map();
+    for(const l of lines){ const k=[l.d.st,l.r.st,l.sk,l.i].join("|"); const m=mg.get(k), q1=l.ph===1?l.qty:0;
+      if(m){ m.qty+=l.qty; m.q1+=q1; m.ph=Math.min(m.ph,l.ph);} else mg.set(k,{...l,q1}); }
+    const out = [...mg.values()]; out.stats = stats; return out;
+  };
 
-    // 3) allocation
-    jobs.forEach(j=>{ j.left=j.d.p.slice(); j.used=[]; });
-    const give = (j,rc,i,q,ph)=>{ if(q<=0) return 0; j.left[i]-=q; liveU(rc)[i]+=q;
-      let k=j.used.indexOf(rc); if(k<0){ j.used.push(rc); k=j.used.length-1; }
-      lines.push({scn:j.scn,ph,g:p.g,sk:p.sk,i,qty:q,d:j.d,r:rc,rank:k+1}); return q; };
-    const zs = (r,i)=> r.zs ? r.zs[i] : 0;
-    const sizeStr = (r,idx)=>{ let s=0,c=0; const cur=liveU(r); idx.forEach(i=>{ s+=zs(r,i); c+=cur[i]; }); return s+c>0 ? s/(s+c) : 0; };
-    // ranking: 1) missing sizes this donor can fill  2) size STR of those sizes  3) distance | tie: style L30
-    const rank = (j,list,fillMode)=> list.map(r=>{ const cur=liveU(r), idx=[];
-        for(let i=0;i<10;i++) if(SET[i] && j.left[i]>0 && (!fillMode || cur[i]<SET[i])) idx.push(i);
-        return {r, n: fillMode?idx.length:0, s:sizeStr(r,idx), dd:dist(j.d,r)}; })
-      .filter(x=> !fillMode || x.n>0)
-      .sort((a,b)=> b.n-a.n || b.s-a.s || a.dd-b.dd || b.r.l30-a.r.l30).map(x=>x.r);
-    const other = (j,r)=> r!==j.d && r.st!==j.d.st;
+  // 3) min rules: block what fails and re-plan, so freed stock goes to the next receivers
+  const fails = out=>{
+    const f = {lane:[], style:[], line:[]};
+    const tot = keyf=>{ const t=new Map(); out.forEach(l=>{ const k=keyf(l); t.set(k,(t.get(k)||0)+l.qty); }); return t; };
+    if(C.lineMin.on) out.forEach(l=>{ if(l.qty < C.lineMin.v) f.line.push(l.d.st+"|"+l.r.st+"|"+l.sk+"|"+l.i); });
+    if(C.styleMin.on) tot(l=>l.d.st+"|"+l.r.st+"|"+l.sk).forEach((q,k)=>{ if(q < C.styleMin.v) f.style.push(k); });
+    if(C.laneMin.on) tot(l=>l.d.st+"|"+l.r.st).forEach((q,k)=>{ if(q < C.laneMin.v) f.lane.push(k); });
+    if(C.laneRows.on){ const n=new Map(); out.forEach(l=>{ const k=l.d.st+"|"+l.r.st; n.set(k,(n.get(k)||0)+1); });
+      n.forEach((c,k)=>{ if(c < C.laneRows.v) f.lane.push(k); }); }
+    if(C.maxDnr.on){ const by=new Map();
+      tot(l=>l.d.st+"|"+l.r.st).forEach((q,k)=>{ const r=k.split("|")[1]; (by.get(r)||by.set(r,[]).get(r)).push([k,q]); });
+      by.forEach(arr=> arr.sort((x,y)=>y[1]-x[1]).slice(C.maxDnr.v).forEach(x=> f.lane.push(x[0]))); }
+    return f; };
+  const blk = {lane:new Set(), style:new Set(), line:new Set()};
+  let out = plan(blk), pass = 1;
+  for(; pass < 12; pass++){
+    const f = fails(out), n0 = blk.lane.size+blk.style.size+blk.line.size;
+    f.lane.forEach(k=>blk.lane.add(k)); f.style.forEach(k=>blk.style.add(k)); f.line.forEach(k=>blk.line.add(k));
+    if(blk.lane.size+blk.style.size+blk.line.size === n0) break;   // nothing new failed -> plan is final
+    out = plan(blk);
+  }
+  { const f = fails(out);                                           // safety net if the loop hit its limit
+    const L=new Set(f.lane), Y=new Set(f.style), I=new Set(f.line);
+    if(L.size||Y.size||I.size){ const st=out.stats; out = out.filter(l=>{ const k=l.d.st+"|"+l.r.st;
+      return !L.has(k) && !Y.has(k+"|"+l.sk) && !I.has(k+"|"+l.sk+"|"+l.i); }); out.stats=st; } }
+  const stats = out.stats; stats.passes = pass; stats.blocked = blk.lane.size+blk.style.size+blk.line.size;
 
-    // Phase 1 - fill cut: top each cut receiver up to 1 set with the sizes it is missing
-    for(const j of jobs){
-      const cand = rank(j, j.pool.filter(r=> other(j,r) && isCutU(liveU(r),plus)), true).slice(0, N);
-      for(const rc of cand){ const cur=liveU(rc); for(let i=0;i<10;i++) if(SET[i]) give(j,rc,i, Math.min(Math.max(0,SET[i]-cur[i]), j.left[i]), 1); }
-    }
-    // Phase 2 - strengthen: +1 set per receiver per round, R1..RN, back to R1 until the donor runs out
-    if(A.strengthen) for(const j of jobs){
-      if(!sum(j.left)) continue;
-      const ok = r=> other(j,r) && !isCutU(liveU(r),plus) && (forced || (r.l30>0 && (ST[r.st].fill<0 || ST[r.st].fill < A.fillMax)));
-      const keep = j.used.filter(ok);
-      const fresh = rank(j, j.pool.filter(r=> ok(r) && !j.used.includes(r)), false).slice(0, Math.max(0, N - j.used.length));
-      const list = [...keep, ...fresh]; if(!list.length) continue;
-      const lvl = list.map(r=>{ const cur=liveU(r); let m=Infinity; for(let i=0;i<10;i++) if(SET[i]) m=Math.min(m, Math.floor(cur[i]/SET[i])); return m; });
-      const rounds = A.repeat ? 500 : 1;
-      for(let t=1; t<=rounds; t++){
-        list.forEach((rc,ri)=>{ const cur=liveU(rc);
-          for(let i=0;i<10;i++) if(SET[i]) give(j,rc,i, Math.min(Math.max(0,(lvl[ri]+t)*SET[i]-cur[i]), j.left[i]), 2); });
-        if(!j.left.some((v,i)=> v>0 && SET[i])) break;
-      }
-    }
-  }
-
-  // merge duplicate (donor, receiver, sku, size) lines
-  const mg = new Map();
-  // (a route can get the same size in both phases: one upload row, q1 keeps the Fill-cut part)
-  for(const l of lines){ const k=[l.d.st,l.r.st,l.sk,l.i].join("|"); const m=mg.get(k), q1=l.ph===1?l.qty:0;
-    if(m){ m.qty+=l.qty; m.q1+=q1; m.ph=Math.min(m.ph,l.ph);} else mg.set(k,{...l,q1}); }
-  let out = [...mg.values()];
-
-  // ---------- constraints ----------
-  const C = S.caps;
-  if(C.lineMax.on) out.forEach(l=> l.qty=Math.min(l.qty, C.lineMax.v));
-  if(C.lineMin.on) out = out.filter(l=> l.qty>=C.lineMin.v);
-  if(C.skuMax.on){
-    const acc=new Map(); out.sort((a,b)=> a.ph-b.ph || a.rank-b.rank || b.qty-a.qty);
-    out.forEach(l=>{ const k=l.r.st+"|"+l.sk, u=acc.get(k)||0, q=Math.max(0,Math.min(l.qty,C.skuMax.v-u)); l.qty=q; acc.set(k,u+q); });
-    out = out.filter(l=>l.qty>0);
-  }
-  const tot = keyf=>{ const t=new Map(); out.forEach(l=>{ const k=keyf(l); t.set(k,(t.get(k)||0)+l.qty); }); return t; };
-  if(C.styleMin.on){ const t=tot(l=>l.d.st+"|"+l.r.st+"|"+l.sk); out = out.filter(l=> t.get(l.d.st+"|"+l.r.st+"|"+l.sk) >= C.styleMin.v); }
-  if(C.laneMin.on){ const t=tot(l=>l.d.st+"|"+l.r.st); out = out.filter(l=> t.get(l.d.st+"|"+l.r.st) >= C.laneMin.v); }
-  if(C.maxDnr.on){
-    const t=tot(l=>l.d.st+"|"+l.r.st), by=new Map();
-    t.forEach((q,k)=>{ const r=k.split("|")[1]; (by.get(r)||by.set(r,[]).get(r)).push([k,q]); });
-    const keep=new Set(); by.forEach(arr=> arr.sort((x,y)=>y[1]-x[1]).slice(0,C.maxDnr.v).forEach(x=>keep.add(x[0])));
-    out = out.filter(l=> keep.has(l.d.st+"|"+l.r.st));
-  }
-  if(C.rcvMaxUnits.on){
-    const acc=new Map(); out.sort((a,b)=> a.ph-b.ph || a.rank-b.rank || b.qty-a.qty);
-    out.forEach(l=>{ const u=acc.get(l.r.st)||0, q=Math.max(0,Math.min(l.qty,C.rcvMaxUnits.v-u)); l.qty=q; acc.set(l.r.st,u+q); });
-    out = out.filter(l=>l.qty>0);
-  }
   // ---------- does the receiver end up full size? ----------
   const post = new Map();
   out.forEach(l=>{ const k=l.r.st+"#"+l.sk; let v=post.get(k); if(!v){ v=l.r.u.slice(); post.set(k,v);} v[l.i]+=l.qty; });
   out.forEach(l=>{ const plus=!!SK[l.sk].plus; l.wasCut = isCutU(l.r.u,plus); l.full = !isCutU(post.get(l.r.st+"#"+l.sk), plus); });
-  if(S.f.rcvFull!=="any") out = out.filter(l=> triOk(S.f.rcvFull, l.full));
-  return done(out);
+  if(S.f.rcvFull!=="any"){ out = out.filter(l=> triOk(S.f.rcvFull, l.full)); out.stats = stats; }
+  return out;
 }
 
 // ============================================================
@@ -680,7 +758,8 @@ document.addEventListener("mousemove", e=>{ const b=$("#tip"); if(b.style.displa
 // result filters (subset output, no re-run). "full" is the same setting as Receiver rules -> Receiver becomes full size
 const RF = [ ["scn","Scenario", l=>"S"+l.scn+" "+SCN[l.scn]], ["ph","Phase", l=>PH[phOf(l)]], ["cat","Category", l=>D.cats[SK[l.sk].cat]],
   ["grp","Group", l=>l.g], ["dnr","Donor store", l=>nm(ST[l.d.st])], ["rcv","Receiver store", l=>nm(ST[l.r.st])],
-  ["size","Size", l=>sizeLblI(SK[l.sk],l.i)], ["rank","Receiver rank", l=>"R"+l.rank] ];
+  ["size","Size", l=>sizeLblI(SK[l.sk],l.i)], ["rank","Receiver rank", l=>"R"+l.rank],
+  ["lvl","Transfer level", l=>LEVEL[xferLevel(ST[l.d.st].type,ST[l.r.st].type)]] ];
 function applyRF(){
   const act = RF.filter(([k])=>S.rf[k]);
   OUT = act.length ? OUT_ALL.filter(l=> act.every(([k,,f])=> f(l)===S.rf[k])) : OUT_ALL.slice();
@@ -691,7 +770,7 @@ function buildRF(){
     const others = RF.filter(([k2])=>k2!==k && S.rf[k2]);
     const m=new Map(); OUT_ALL.forEach(l=>{ if(others.every(([k2,,f2])=>f2(l)===S.rf[k2])){ const v=f(l); m.set(v,(m.get(v)||0)+l.qty); } });
     if(S.rf[k] && !m.has(S.rf[k])) m.set(S.rf[k],0);
-    const opts=[...m.entries()].sort((a,b)=> ["size","rank","scn","ph"].includes(k) ? String(a[0]).localeCompare(String(b[0]),undefined,{numeric:true}) : b[1]-a[1]);
+    const opts=[...m.entries()].sort((a,b)=> ["size","rank","scn","ph","lvl"].includes(k) ? String(a[0]).localeCompare(String(b[0]),undefined,{numeric:true}) : b[1]-a[1]);
     return `<label>${lbl}<select data-rf="${k}" class="${S.rf[k]?"act":""}"><option value="">All</option>${opts.map(([v,q])=>`<option value="${esc(v)}" ${S.rf[k]===v?"selected":""}>${esc(v)} (${fmt(q)})</option>`).join("")}</select></label>`;
   }).join("");
   const full = `<label ${tipA("Same setting as Receiver rules > Receiver becomes full size. Changing it re-runs the plan.")}>Rcv becomes full<select id="rfFull" class="${S.f.rcvFull!=="any"?"act":""}">${[["any","All"],["yes","Yes"],["no","No"]].map(([v,l])=>`<option value="${v}" ${S.f.rcvFull===v?"selected":""}>${l}</option>`).join("")}</select></label>`;
@@ -765,7 +844,7 @@ function buildControls(){
     ${winList}
     <div class="row" ${tipA("S1 & S3: donor has had no offline sale of the style in the last N days. S4 uses the opposite: a sale within N days.")}><span>No sales in last (days) · S1, S3, S4<span class="i">ⓘ</span></span><input type="number" min="1" list="winList" id="win" value="${S.win}"></div>
     <div class="row" ${tipA("S2 (full set): donor has had no offline sale of the style in the last N days.")}><span>No sales in last (days) · S2<span class="i">ⓘ</span></span><input type="number" min="1" list="winList" id="win2" value="${S.win2}"></div>
-    <div class="row" ${tipA("Donor must have received the style at least N days ago, so new arrivals get time to sell. Inward = last B2B inward, else the first order date on the day the store first had stock.")}><span>Donor last inward older than (days)<span class="i">ⓘ</span></span><input type="number" min="0" list="winList" id="inwDays" value="${S.inwDays}"></div>`);
+    <div class="row" ${tipA("Donor must have first received the style at least N days ago, so new arrivals get time to sell. Inward = the OLDEST of: first B2B inward, first day the store had stock, first order date. Replen inwards don't reset it.")}><span>Donor first inward older than (days)<span class="i">ⓘ</span></span><input type="number" min="0" list="winList" id="inwDays" value="${S.inwDays}"></div>`);
   const prodCard = card("prod","Product & style",`
     <div class="row"><span>Size type</span><select id="sizeType">
       ${[["all","All"],["regular","Regular only"],["plus","Plus only"]].map(([v,l])=>`<option value="${v}" ${S.sizeType===v?"selected":""}>${l}</option>`).join("")}</select></div>
@@ -783,26 +862,37 @@ function buildControls(){
     <label class="ck" ${tipA("Receiver must have sold the style in the last 30 days.")}><input type="checkbox" id="rcvSales" ${S.rcvNeedSales?"checked":""}> Receiver has L30 sales<span class="i">ⓘ</span></label>
     <label class="ck" ${tipA("S3 only: send only to stores that already hold a full size set.")}><input type="checkbox" id="s3Full" ${S.s3Full?"checked":""}> S3: receiver must already be full<span class="i">ⓘ</span></label>`, false);
   const allocCard = card("alloc","Allocation (how units are split)",`
-    ${CU?"":`<div class="row" ${tipA("Maximum stores one donor sends a style to. Ranked by 1) missing sizes the donor can fill, 2) size STR, 3) distance.")}><span>Receivers per donor<span class="i">ⓘ</span></span>
+    ${CU?"":`<div class="row" ${tipA("Maximum stores one donor sends a style to. Ranked by 1) missing sizes the donor can fill, 2) size ROS of those sizes, 3) distance; tie: style STR.")}><span>Receivers per donor<span class="i">ⓘ</span></span>
       <div class="seg" id="nRcv" style="width:170px">${[1,2,3,4,5].map(n=>`<button data-v="${n}" class="${A.n===n?"on":""}">${n}</button>`).join("")}</div></div>`}
     <label class="ck" ${tipA("After broken sets are made full, leftover units strengthen full sets: only stores that sold the SKU and whose fill rate is below the limit.")}><input type="checkbox" id="strengthen" ${A.strengthen?"checked":""}> Phase 2: strengthen full sets<span class="i">ⓘ</span></label>
     <div class="row" ${tipA("Fill rate = store apparel inventory / base stock (GS_SHEET3). Stores at or above this are not strengthened. Unknown base stock = allowed.")}><span>&nbsp;&nbsp;only if store fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="fillMax" value="${A.fillMax}"></div>
     <label class="ck" ${tipA("On: keep giving +1 set per receiver per round (R1 to RN, then back to R1) until the donor runs out. Off: only one round.")}><input type="checkbox" id="repeat" ${A.repeat?"checked":""}> &nbsp;&nbsp;Repeat rounds until donor stock is used up<span class="i">ⓘ</span></label>`);
   const capCard = card("caps","Constraints (apply only when ticked)",`
-    ${capRow("maxDnr","Max donors per receiver","A receiver keeps only its N biggest donor stores.")}
-    ${capRow("styleMin","Min units per style per store pair","Drops a style move from one donor to one receiver below N units (removes 1-2 unit tail moves, keeps 1-unit size fills inside bigger moves).")}
-    ${capRow("laneMin","Min units per store pair","Drops a whole donor→receiver shipment below N units.")}
-    ${capRow("lineMin","Min qty per SKU-size line","Drops single size lines below N units. Note: blocks 1-unit XS/XXL fills.")}
+    ${capRow("maxDnr","Max donors per receiver","A receiver keeps its N biggest donor stores; the other pairs are blocked and the plan is re-run.")}
+    ${capRow("styleMin","Min units per style per store pair","A style move from one donor to one receiver below N units is blocked and re-planned (removes 1-2 unit tail moves, keeps 1-unit size fills inside bigger moves).")}
+    <div class="note" style="margin:0 0 6px">Max limits are applied while allocating (extra units go to the next receiver). Min limits block the failing store pair / style / line and the whole plan is re-run, so the freed stock is re-allocated.</div>
+    ${capRow("laneMin","Min units per store pair","A donor→receiver shipment below N units is blocked and the plan is re-run without that pair.")}
+    ${capRow("laneMax","Max units per store pair","A donor→receiver shipment never exceeds N units; the rest goes to the next ranked receiver.")}
+    ${capRow("laneRows","Min SKU-size rows per store pair","A donor→receiver shipment with fewer than N SKU-size rows is blocked and the plan is re-run without that pair.")}
+    ${capRow("lineMin","Min qty per SKU-size line","Size lines below N units are blocked and re-planned. Note: blocks 1-unit XS/XXL fills.")}
     ${capRow("lineMax","Max qty per SKU-size line","Caps each size line at N units.")}
     ${capRow("skuMax","Max qty per SKU per receiver","Caps all sizes of one style into one receiver.")}
     ${capRow("rcvMaxUnits","Max units into a receiver","Caps the total units a receiver gets.")}`, false);
+  const tcount = (()=>{ const m={}; ST.forEach(s=>m[s.type]=(m[s.type]||0)+1); return m; })();
+  const ptCard = card("ptype","Store-type transfers",`
+    <div class="note" style="margin:0 0 6px">Applies to every IST type. Untick a pair to block it; stock is re-allocated to allowed stores. Stores: ${TYPES.concat(["UNKNOWN"]).filter(x=>tcount[x]).map(x=>x+" "+tcount[x]).join(" · ")}</div>
+    ${[1,2,3,4].map(lv=>{ const ks=PAIRS.filter(k=>pairLevel(k)===lv); return ks.length ? `<div class="sub2">${LEVEL[lv]}</div>`+
+        ks.map(k=>`<label class="ck" ${tipA(k.replace("-"," ↔ ")+": "+xferDoc({type:k.split("-")[0],state:"X"},{type:k.split("-")[1],state:"X"}).split(";")[0])}><input type="checkbox" data-pt="${k}" ${S.ptypes.has(k)?"checked":""}> ${k.replace("-"," ↔ ")}<span class="i">ⓘ</span></label>`).join("") : ""; }).join("")}
+    ${tcount.UNKNOWN?`<label class="ck"><input type="checkbox" data-pt="UNKNOWN" ${S.ptypes.has("UNKNOWN")?"checked":""}> Pairs with an unknown store type</label>`:""}
+    <div class="msh"><span></span><span><a id="ptAll">all</a><a id="ptNone">none</a></span></div>`, false,
+    "Ownership model from the store name: COCO / FOCO = company operated, COFO / FOFO = franchise operated.");
   const g=S.geo, st=storeItems();
   const geoCard = side=> card(side+"Geo", side==="dnr"?"Donor geography":"Receiver geography",`
     ${msHead(side+"City","Cities")}${msBox("ms_"+side+"City", CITIES.map(c=>[c,c]), g[side+"City"])}
     ${msHead(side+"Clu","Clusters")}${msBox("ms_"+side+"Clu", CLUS.map(c=>[c,c]), g[side+"Clu"])}
     ${msHead(side+"St","Stores")}${msBox("ms_"+side+"St", st, g[side+"St"], true)}`, false,
     "A store must match all three: its city, its cluster and the store itself must be ticked.");
-  $("#ctl").innerHTML = (CU ? customCard() : typeCard) + scenCard + allocCard + rcvCard + dnrCard + capCard + prodCard
+  $("#ctl").innerHTML = (CU ? customCard() : typeCard) + ptCard + scenCard + allocCard + rcvCard + dnrCard + capCard + prodCard
     + (CU ? "" : geoCard("dnr") + geoCard("rcv"))
     + `<button class="btn full" id="reset">Reset ${CU?"Custom IST":"Auto IST"}</button>`;
   wire();
@@ -849,6 +939,9 @@ function wire(){
   c.querySelectorAll("[data-cap]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.cap].on=x.checked; recompute();});
   c.querySelectorAll("[data-capv]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.capv].v=+x.value||0; if(S.caps[x.dataset.capv].on) recompute();});
   on("sizeType","onchange",e=>{S.sizeType=e.target.value; recompute();});
+  c.querySelectorAll("[data-pt]").forEach(x=>x.onchange=()=>{ x.checked ? S.ptypes.add(x.dataset.pt) : S.ptypes.delete(x.dataset.pt); recompute(); });
+  const ptSet = v=>{ c.querySelectorAll("[data-pt]").forEach(x=>{ x.checked=v; v ? S.ptypes.add(x.dataset.pt) : S.ptypes.delete(x.dataset.pt); }); recompute(); };
+  on("ptAll","onclick",()=>ptSet(true)); on("ptNone","onclick",()=>ptSet(false));
   const msRead=()=>{ const cs=readMs("msCat",true); S.cats = cs || new Set(D.cats.map((_,i)=>i));
     if(!CU) ["dnr","rcv"].forEach(s=>{ S.geo[s+"City"]=readMs("ms_"+s+"City"); S.geo[s+"Clu"]=readMs("ms_"+s+"Clu"); S.geo[s+"St"]=readMs("ms_"+s+"St",true); });
     recompute(); };
@@ -894,11 +987,13 @@ function kpis(){
     .map(([l,v,t])=>`<div class="kpi" ${tipA(t)}><div class="l">${l} <span class="i">ⓘ</span></div><div class="v">${v}</div></div>`).join("");
 }
 const COLS = [["scn","Scn"],["ph","Phase"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],
-  ["code","SKU code"],["qty","Qty",1],["cat","Category"],["rank","R#",1],["dsz","Donor shelf sizes"],["rsz","Rcv sizes (before)"],["full","Rcv full?"],["g","Group"]];
+  ["code","SKU code"],["qty","Qty",1],["cat","Category"],["rank","R#",1],["dsz","Donor shelf sizes"],["rsz","Rcv sizes (before)"],["full","Rcv full?"],["g","Group"],
+  ["dty","Donor type"],["rty","Rcv type"],["lvl","Transfer level"],["ss","Same state?"],["dstate","Donor state"],["rstate","Rcv state"],["doc","Document / treatment"]];
 const szStr = (u,sk)=> u.map((v,i)=>v>0?sizeLblI(sk,i)+":"+v:null).filter(Boolean).join(" ");
 function lineRow(l){ const sk=SK[l.sk], d=ST[l.d.st], r=ST[l.r.st];
   return {scn:l.scn,ph:PH[phOf(l)],g:l.g,dbc:d.bc,dst:d.name,rbc:r.bc,rst:r.name,code:sizeCode(sk,l.i),cat:D.cats[sk.cat],qty:l.qty,rank:l.rank,
-          dsz:szStr(l.d.p,sk),rsz:szStr(l.r.u,sk),full:l.full?"Yes":"No"}; }
+          dsz:szStr(l.d.p,sk),rsz:szStr(l.r.u,sk),full:l.full?"Yes":"No",
+          dty:d.type,rty:r.type,lvl:LEVEL[xferLevel(d.type,r.type)],ss:ssLbl(d,r),dstate:d.state,rstate:r.state,doc:xferDoc(d,r)}; }
 function sortRows(rows){ const {col,dir}=S.sort; return rows.sort((a,b)=> (a[col]>b[col]?1:a[col]<b[col]?-1:0)*dir); }
 function table(cols,rows,limit){
   const shown = rows.slice(0,limit||rows.length);
@@ -919,8 +1014,9 @@ function render(){
   if(S.tab==="lines") v.innerHTML = table(COLS, sortRows(filtered(OUT.map(lineRow))), 1500);
   else if(S.tab==="lanes"){
     const m=new Map(); OUT.forEach(l=>{ const k=l.d.st+"|"+l.r.st; let a=m.get(k);
-      if(!a){ a={dbc:ST[l.d.st].bc,dst:ST[l.d.st].name,rbc:ST[l.r.st].bc,rst:ST[l.r.st].name,g:l.g,qty:0,lines:0,skus:new Set()}; m.set(k,a);} a.qty+=l.qty; a.lines++; a.skus.add(l.sk); });
-    v.innerHTML = table([["g","Group"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],["skus","Styles",1],["lines","SKU-size rows",1],["qty","Units",1]],
+      if(!a){ const D_=ST[l.d.st], R_=ST[l.r.st]; a={dbc:D_.bc,dst:D_.name,rbc:R_.bc,rst:R_.name,g:l.g,qty:0,lines:0,skus:new Set(),
+        pt:D_.type+" → "+R_.type,lvl:LEVEL[xferLevel(D_.type,R_.type)],ss:ssLbl(D_,R_),doc:xferDoc(D_,R_)}; m.set(k,a);} a.qty+=l.qty; a.lines++; a.skus.add(l.sk); });
+    v.innerHTML = table([["g","Group"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],["pt","Types"],["lvl","Transfer level"],["ss","Same state?"],["skus","Styles",1],["lines","SKU-size rows",1],["qty","Units",1],["doc","Document / treatment"]],
       sortRows(filtered([...m.values()].map(a=>({...a,skus:a.skus.size})))));
   } else if(S.tab==="scen"){
     const m=new Map(); OUT.forEach(l=>{ const k=l.g+"|"+l.scn; let a=m.get(k);
@@ -938,7 +1034,8 @@ function logicHTML(){
   const CU=S.page==="custom", cs=S.custom, A=S.alloc, on=[1,2,3,4].filter(n=>S.scen[n]);
   const tri=(m,y,n)=> m==="any"?null:(m==="yes"?y:n);
   const caps=[["maxDnr","each receiver keeps at most %v donor stores"],["styleMin","a style move between two stores needs at least %v units"],
-    ["laneMin","a donor→receiver shipment needs at least %v units"],["lineMin","each size line needs at least %v units"],["lineMax","each size line is capped at %v units"],
+    ["laneMin","a donor→receiver shipment needs at least %v units"],["laneMax","a donor→receiver shipment carries at most %v units"],
+    ["laneRows","a donor→receiver shipment needs at least %v SKU-size rows"],["lineMin","each size line needs at least %v units"],["lineMax","each size line is capped at %v units"],
     ["skuMax","a receiver gets at most %v units of one style"],["rcvMaxUnits","a receiver gets at most %v units in total"]]
     .filter(([k])=>S.caps[k].on).map(([k,t])=>t.replace("%v",S.caps[k].v));
   const where = CU ? `<b>Custom IST</b>, ${cs.mode==="d1"?"1 donor → many receivers":"many donors → 1 receiver"}. Donors: ${[...cs.dnr].join(", ")||"none picked"}. Receivers: ${[...cs.rcv].join(", ")||"none picked"}.`
@@ -950,8 +1047,8 @@ function logicHTML(){
      S.scen[2]?`<span class="tag s2">S2</span> Full set with no sale in the last <b>${S.win2}</b> days.`:null,
      S.scen[3]?`<span class="tag s3">S3</span> Broken set the warehouse can refill, with no sale in the last <b>${S.win}</b> days${S.s3Full?"; it only sends to stores that already hold a full set":""}.`:null,
      S.scen[4]?`<span class="tag s4">S4</span> Broken set the warehouse can't refill but which sold in the last <b>${S.win}</b> days in 2+ stores of the group: the lower half by stock sends to the upper half.`:null,
-     `Every donor must have the units <b>on the shelf</b> (JIT stock can't be sent) and its last inward must be at least <b>${S.inwDays}</b> days old.`,
-     "In S1–S3 the group's best seller of the style never gives stock.",
+     `Every donor must have the units <b>on the shelf</b> (JIT stock can't be sent) and its <b>first</b> inward of the style must be at least <b>${S.inwDays}</b> days old (replen inwards don't reset it).`,
+     "In S1–S3 the group's best store for the style (highest STR) never gives stock.",
      tri(S.f.dnrCut,"Only donors with a broken set.","Only donors with a full set."), tri(S.f.nrc,"Only NRC donors.","Only non-NRC donors."),
      !CU && (S.geo.dnrCity||S.geo.dnrClu||S.geo.dnrSt) ? "Donors are limited to the cities / clusters / stores ticked in Donor geography." : null ].filter(Boolean);
   const rc = [ forced ? "Any picked receiver (sales and STR rules are skipped)." : null,
@@ -968,13 +1065,32 @@ function logicHTML(){
   <h4>2. Which styles</h4>${li(pr)}
   <h4>3. Who gives stock (donors)</h4>${li(dn)}
   <h4>4. Who can receive</h4>${li(rc)}
-  <h4>5. How receivers are ranked</h4><ol><li>Most missing sizes this donor can fill</li><li>Highest size sell-through for those sizes (size sales ÷ (size sales + size stock), last 30 days)</li><li>Nearest store (pincode gap)</li></ol><p>Tie-breaker: the receiver's last-30-day sales of the style. ${CU?"All picked receivers are used.":`Each donor uses its top <b>${A.n}</b> receiver(s).`}</p>
+  <h4>5. How receivers are ranked</h4><p>Stores are ranked for the <b>style</b> by STR (sell-through), and for the <b>sizes</b> by ROS.</p>
+  <ol><li>Most missing sizes this donor can fill</li><li>Highest size ROS for those sizes (size sales in the last 30 days ÷ 30)</li><li>Nearest store (pincode gap)</li></ol><p>Tie-breaker: the receiver's style STR, then its last-30-day sales of the style. ${CU?"All picked receivers are used.":`Each donor uses its top <b>${A.n}</b> receiver(s).`}</p>
   <h4>6. How units are split</h4><ol>
     <li><b>Phase 1 – Fill cut:</b> each broken-set receiver, in rank order, gets only the sizes it is missing, up to 1 set (XS 1 : S 2 : M 3 : L 3 : XL 2 : XXL 1; plus sizes 1 each of 3XL–6XL).</li>
     <li>${A.strengthen?`<b>Phase 2 – Strengthen:</b> leftover units go to full-set receivers ${forced?"(no extra rule for forced SKUs)":`that sold the SKU in the last 30 days and whose store fill rate is below <b>${A.fillMax}%</b>`}: +1 set each, R1 → R${CU?"N":A.n}, ${A.repeat?"then back to R1, round after round until the donor runs out":"one round only"}.`:"<b>Phase 2 is off:</b> units left after Phase 1 stay with the donor."}</li>
     <li>Anything that no eligible receiver can take stays with the donor.</li></ol>
   <h4>7. Limits</h4>${li(caps.map(c=>c[0].toUpperCase()+c.slice(1)+"."))}
+  ${caps.length?`<p class="note">Max limits are applied while allocating, so extra units go to the next ranked receiver. Min limits block the failing pair / style / line and the whole plan is re-run (${OUT_ALL.stats?.passes||1} pass(es), ${fmt(OUT_ALL.stats?.blocked||0)} blocked), so freed stock is re-allocated instead of just being dropped.</p>`:""}
+  <h4>8. Store-type transfers</h4>${li([S.ptypes.size===PAIRS.length+1?"All store-type pairs are allowed.":"Allowed: "+PAIRS.filter(k=>S.ptypes.has(k)).map(k=>k.replace("-"," ↔ ")).join(", ")+(S.ptypes.has("UNKNOWN")?", unknown-type stores":"")+". Blocked pairs are skipped while allocating."])}
+  ${complianceHTML(S.type==="inter" && !CU)}
   ${S.f.rcvFull!=="any"?`<p>Only lines where the receiver ${S.f.rcvFull==="yes"?"ends with a full set":"is still broken afterwards"} are kept.</p>`:""}`;
+}
+
+// collapsible compliance notes (open by default for Inter Cluster)
+function complianceHTML(open){
+  const rows = [
+    ["1 · Easy","COCO → COCO","Delivery Challan @ COGS+25%. No GST impact.","Tax invoice @ COGS+25%. E-invoice mandatory."],
+    ["2 · Moderate","COCO ↔ FOCO / FICO","Delivery Challan @ COGS. No GST impact.","Tax invoice @ COGS+25%. E-invoice mandatory."],
+    ["3 · Difficult","COCO / FOCO / FICO → COFO / FOFO","Tax invoice Brand → Franchise @ pre-agreed billing value (e.g. MRP-18% or MRP-35%).",
+      "Tax invoice Brand → Brand in the franchise's state @ Cost+25% (e.g. Karnataka → Gujarat), then Brand → Franchise @ pre-agreed billing value."],
+    ["4 · Very difficult","COFO / FOFO → COFO / FOFO","Purchase return Franchise → Brand in the state it was bought from (Brand raises Credit Note, Franchise raises Debit Note), then Brand → Franchise tax invoice @ pre-agreed billing value.",
+      "Purchase return as in same state, then Brand → Brand in the receiving franchise's state @ Cost+25% (e.g. Gujarat → Maharashtra), then Brand → Franchise @ pre-agreed billing value."]];
+  return `<details class="cd" ${open?"open":""} style="margin-top:14px"><summary>Inter-state / store-type transfer rules (finance &amp; compliance)</summary><div class="bd">
+    <p class="note">CO = company operated (company bills the customer): COCO, FOCO, FICO. FO = franchise operated (franchise bills the customer): COFO, FOFO. Level 1 is the easiest to fulfil, 4 the hardest.
+    E-way bill is mandatory for goods above ₹50,000 in every case. A franchise-operated store sending to a company-operated store is treated as level 4 (it needs a purchase return first).</p>
+    ${stbl(["Level","Transfer","Within same state","Inter state"],rows,9)}</div></details>`;
 }
 
 // ---------- Analysis tab ----------
@@ -995,8 +1111,8 @@ function analysisHTML(){
     a.single? "<span class='warn'>Ignored: single-store city</span>" : a.n<2 ? "<span class='warn'>Ignored: only 1 store</span>" : [...a.z].includes("UNMAPPED") ? "Considered (zone unmapped)" : "Considered"]);
   const src=[0,0,0,0]; R.forEach(r=> src[r.isrc+1]++);
   return `<h4>Scenario funnel (current settings)</h4>
-  <p class="note">Store-SKU = one style in one store. Each column keeps only what passed the previous one.</p>
-  ${stbl(["Scenario","Meets condition","Passes donor filters","Has shelf stock","Inward ≥ "+S.inwDays+"d","Not group top seller","Planned donor store-SKUs","Donor stores","Receiver stores","Units"],funnel)}
+  <p class="note">The first six columns count <b>donor store-styles</b> (one style in one donor store, all sizes together). Each column keeps only what passed the previous one. The last three are distinct stores and units in the final plan.</p>
+  ${stbl(["Scenario","Donor store-styles: meet scenario condition","…pass donor filters","…have shelf stock","…first inward ≥ "+S.inwDays+"d","…not the group's top store","…in final plan","Donor stores (count)","Receiver stores (count)","Units planned"],funnel)}
   <h4>Cut sizes: before vs after</h4>
   ${stbl(["Measure","Count"],[["Broken-set store-SKUs in the groups considered (before IST)",fmt(st.cutBefore||0)],
      ["Broken-set receivers that get stock",fmt(cutRcv.length)],["…of which become a full size set",fmt(nowFull)+" ("+pct(nowFull,cutRcv.length)+")"],
@@ -1007,10 +1123,19 @@ function analysisHTML(){
   ${stbl(["","S1","S2","S3","S4"],[
     ["Donor size set","Broken","Full","Broken","Broken"],["Warehouse can refill?","No (NRC)","Any","Yes","No (NRC)"],
     ["Donor sales","None in "+S.win+"d","None in "+S.win2+"d","None in "+S.win+"d","Sold in "+S.win+"d"],
-    ["Group top seller protected","Yes","Yes","Yes","No"],["Receivers","Qualified","Qualified","Qualified"+(S.s3Full?", full set only":""),"Upper half by stock of the S4 stores"],
+    ["Group top store (STR) protected","Yes","Yes","Yes","No"],["Receivers","Qualified","Qualified","Qualified"+(S.s3Full?", full set only":""),"Upper half by stock of the S4 stores"],
     ["Goal","Complete broken sets elsewhere","Move dead sets","Move leftover sizes to sellers","Consolidate broken sets into the stronger stores"]],5)}
   <h4>Inward date source (all store-SKUs)</h4>
-  ${stbl(["Source","Store-SKUs"],[["B2B_JOURNEY last inward",fmt(src[1])],["First order date on first-stock day",fmt(src[2])],["First-stock day (no first order date)",fmt(src[3])],["Unknown (treated as old enough)",fmt(src[0])]])}
+  <p class="note">Inward date = the oldest of the three sources below; the table shows which one gave it.</p>
+  ${stbl(["Oldest date came from","Store-styles"],[["B2B_JOURNEY first inward (last ~60 days only)",fmt(src[1])],["FIRST_ORDER_DATE",fmt(src[2])],["First day the store had stock (daily report)",fmt(src[3])],["Unknown (treated as old enough)",fmt(src[0])]])}
+  <h4>Categories</h4>
+  <p class="note">From OFFLINE_MASTER.NEW_CATEGORY (most common value per style); SKU prefix only when blank. ${D.uncat&&D.uncat.styles?`<span class="warn">${fmt(D.uncat.styles)} style(s) have no category anywhere and are left out:</span> ${esc(D.uncat.eg.join(", "))}${D.uncat.styles>D.uncat.eg.length?" …":""}`:"Every style has a category."}</p>
+  ${stbl(["Category","Styles","Store-styles"],D.cats.map((c,i)=>[esc(c),fmt(SK.filter(s=>s.cat===i).length),fmt(R.filter(r=>SK[r.sk].cat===i).length)]))}
+  <h4>Store-type transfers in this plan</h4>
+  ${(()=>{ const m=new Map(); OUT_ALL.forEach(l=>{ const d=ST[l.d.st], r=ST[l.r.st], k=d.type+" → "+r.type+"|"+({Yes:"Same state",No:"Inter state",Unknown:"State unknown"})[ssLbl(d,r)];
+      const a=m.get(k)||{lv:xferLevel(d.type,r.type),pairs:new Set(),q:0}; a.pairs.add(l.d.st+"|"+l.r.st); a.q+=l.qty; m.set(k,a); });
+    const rows=[...m.entries()].sort((a,b)=>a[1].lv-b[1].lv||b[1].q-a[1].q).map(([k,a])=>{ const [pt,ss]=k.split("|"); return [pt,ss,LEVEL[a.lv],fmt(a.pairs.size),fmt(a.q)]; });
+    return rows.length ? stbl(["Types","State","Level","Store pairs","Units"],rows,3) : "<p class='note'>No transfers.</p>"; })()}
   <h4>Geography (${CU?"Custom":({city:"Within City",cluster:"Within Cluster",inter:"Inter Cluster"})[S.type]})</h4>
   <div class="tbl" style="max-height:320px">${stbl(["Group","Zone","Stores","Status"],geo,2)}</div>
   <h4>Formulas</h4>
@@ -1023,14 +1148,15 @@ function analysisHTML(){
     ["Shelf stock","Store units excluding JIT. Only shelf units can be sent."],
     ["STR (style)","Last-30-day sales ÷ opening stock 30 days ago (if missing: total sales ÷ (inventory + total sales))."],
     ["Group STR","Sum of sales ÷ sum of opening stock over the group's stores for the style."],
-    ["Size STR","Size sales (30d) ÷ (size sales + current size stock), over the sizes being sent."],
+    ["Size ROS","Size sales in the last 30 days ÷ 30, summed over the sizes being sent (ranks receivers for sizes)."],
     ["ROS","FINAL_ROS from OFFLINE_MASTER (rate of sale)."],
     ["Fill rate","Store apparel inventory ÷ BASE_STOCK (GS_SHEET3) × 100."],
     ["Distance","|pincode difference| between the two stores (unknown pincode = neutral)."],
     ["1 set","XS 1, S 2, M 3, L 3, XL 2, XXL 1 (12 units). Plus: 1 each of 3XL–6XL."],
-    ["Inward date","Last B2B inward; else FIRST_ORDER_DATE on the first day the store had stock of the style; else that first-stock day."],
+    ["Inward date","Oldest of: first B2B inward, first day the store had stock of the style, FIRST_ORDER_DATE. Replen inwards don't reset it."],
+    ["Store type","2nd part of the store name (SNITCH - COCO - …). State from OFFLINE_MASTER.STATE."],
     ["No sales in N days","Days since the last offline sale ≥ N (never sold counts as no sales)."],
-    ["Group top seller","Rank 1 in the group by L30 sales, then ROS, then stock."]],1)}`;
+    ["Group top store","Rank 1 in the group for the style by STR, then L30 sales, then ROS, then stock."]],1)}`;
 }
 
 // ---------- downloads ----------
