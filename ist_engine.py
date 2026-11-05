@@ -1112,8 +1112,8 @@ function analysisHTML(){
     a.single? "<span class='warn'>Ignored: single-store city</span>" : a.n<2 ? "<span class='warn'>Ignored: only 1 store</span>" : [...a.z].includes("UNMAPPED") ? "Considered (zone unmapped)" : "Considered"]);
   const src=[0,0,0,0]; R.forEach(r=> src[r.isrc+1]++);
   return `<h4>Scenario funnel (current settings)</h4>
-  <p class="note">The first six columns count <b>donor store-styles</b> (one style in one donor store, all sizes together). Each column keeps only what passed the previous one. The last three are distinct stores and units in the final plan.</p>
-  ${stbl(["Scenario","Donor store-styles: meet scenario condition","…pass donor filters","…have shelf stock","…first inward ≥ "+S.inwDays+"d","…not the group's top store","…in final plan","Donor stores (count)","Receiver stores (count)","Units planned"],funnel)}
+  <p class="note">Columns "Meet condition" to "In final plan" count <b>donor store-styles</b> (one style in one donor store); each keeps only what passed the previous column. "Donor stores" and "Receiver stores" count distinct stores, and "Units" is the total units in the final plan.</p>
+  ${stbl(["Scenario","Meet condition","Pass donor filters","Have shelf stock","First inward ≥ "+S.inwDays+"d","Not group top store","In final plan","Donor stores","Receiver stores","Units"],funnel)}
   <h4>Cut sizes: before vs after</h4>
   ${stbl(["Measure","Count"],[["Broken-set store-SKUs in the groups considered (before IST)",fmt(st.cutBefore||0)],
      ["Broken-set receivers that get stock",fmt(cutRcv.length)],["…of which become a full size set",fmt(nowFull)+" ("+pct(nowFull,cutRcv.length)+")"],
