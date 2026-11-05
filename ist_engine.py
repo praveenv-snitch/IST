@@ -486,8 +486,9 @@ const pairKeyT = (a,b)=>{ const x=tNorm(a), y=tNorm(b); return TYPES.indexOf(x)<
 // difficulty: 1 COCO-COCO | 2 company-operated pair | 3 company-operated -> franchise-operated | 4 franchise-operated donor
 const xferLevel = (dt,rt)=> dt==="UNKNOWN"||rt==="UNKNOWN" ? 0 : dt==="COCO"&&rt==="COCO" ? 1 : coOp(dt)&&coOp(rt) ? 2 : coOp(dt) ? 3 : 4;
 const PAIRS = (()=>{ const a=[]; TYPES.forEach((x,i)=>TYPES.slice(i).forEach(y=>a.push(x+"-"+y))); return a; })();
-// a pair type's group = its hardest direction, so unticking a group never leaves the harder way open
-const pairLevel = k=>{ const [x,y]=k.split("-"); return Math.max(xferLevel(x,y), xferLevel(y,x)); };
+// a pair type's group = its company-operated -> franchise direction (as in the finance table);
+// the reverse of a level-3 pair (franchise -> company) needs a purchase return, i.e. level 4
+const pairLevel = k=>{ const [x,y]=k.split("-"); return Math.min(xferLevel(x,y), xferLevel(y,x)); };
 const LEVEL = {0:"Unknown store type",1:"1 · Easy",2:"2 · Moderate",3:"3 · Difficult",4:"4 · Very difficult"};
 const sameState = (a,b)=> a.state!=="UNKNOWN" && a.state===b.state;
 const stateKnown = (a,b)=> a.state!=="UNKNOWN" && b.state!=="UNKNOWN";
@@ -868,21 +869,21 @@ function buildControls(){
     <div class="row" ${tipA("Fill rate = store apparel inventory / base stock (GS_SHEET3). Stores at or above this are not strengthened. Unknown base stock = allowed.")}><span>&nbsp;&nbsp;only if store fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="fillMax" value="${A.fillMax}"></div>
     <label class="ck" ${tipA("On: keep giving +1 set per receiver per round (R1 to RN, then back to R1) until the donor runs out. Off: only one round.")}><input type="checkbox" id="repeat" ${A.repeat?"checked":""}> &nbsp;&nbsp;Repeat rounds until donor stock is used up<span class="i">ⓘ</span></label>`);
   const capCard = card("caps","Constraints (apply only when ticked)",`
-    ${capRow("maxDnr","Max donors per receiver","A receiver keeps its N biggest donor stores; the other pairs are blocked and the plan is re-run.")}
-    ${capRow("styleMin","Min units per style per store pair","A style move from one donor to one receiver below N units is blocked and re-planned (removes 1-2 unit tail moves, keeps 1-unit size fills inside bigger moves).")}
-    <div class="note" style="margin:0 0 6px">Max limits are applied while allocating (extra units go to the next receiver). Min limits block the failing store pair / style / line and the whole plan is re-run, so the freed stock is re-allocated.</div>
-    ${capRow("laneMin","Min units per store pair","A donor→receiver shipment below N units is blocked and the plan is re-run without that pair.")}
-    ${capRow("laneMax","Max units per store pair","A donor→receiver shipment never exceeds N units; the rest goes to the next ranked receiver.")}
-    ${capRow("laneRows","Min SKU-size rows per store pair","A donor→receiver shipment with fewer than N SKU-size rows is blocked and the plan is re-run without that pair.")}
-    ${capRow("lineMin","Min qty per SKU-size line","Size lines below N units are blocked and re-planned. Note: blocks 1-unit XS/XXL fills.")}
+    ${capRow("maxDnr","Max donors per receiver","Keeps a receiver's N biggest donors; others are re-planned.")}
+    ${capRow("styleMin","Min units per style per store pair","A style move between two stores below N units is blocked; stock is re-planned.")}
+    ${capRow("laneMin","Min units per store pair","Shipments below N units are blocked; stock is re-planned.")}
+    ${capRow("laneMax","Max units per store pair","Caps a shipment at N units; the rest goes to the next receiver.")}
+    ${capRow("laneRows","Min SKU-size rows per store pair","Shipments with fewer than N rows are blocked; stock is re-planned.")}
+    ${capRow("lineMin","Min qty per SKU-size line","Size lines below N units are blocked (also stops 1-unit XS/XXL fills).")}
     ${capRow("lineMax","Max qty per SKU-size line","Caps each size line at N units.")}
     ${capRow("skuMax","Max qty per SKU per receiver","Caps all sizes of one style into one receiver.")}
-    ${capRow("rcvMaxUnits","Max units into a receiver","Caps the total units a receiver gets.")}`, false);
+    ${capRow("rcvMaxUnits","Max units into a receiver","Caps the total units a receiver gets.")}`, false,
+    "Max limits apply while allocating. Min limits block what fails and re-run the plan.");
   const tcount = (()=>{ const m={}; ST.forEach(s=>m[s.type]=(m[s.type]||0)+1); return m; })();
   const ptCard = card("ptype","Store-type transfers",`
     <div class="note" style="margin:0 0 6px">Applies to every IST type. Untick a pair to block it; stock is re-allocated to allowed stores. Stores: ${TYPES.concat(["UNKNOWN"]).filter(x=>tcount[x]).map(x=>x+" "+tcount[x]).join(" · ")}</div>
     ${[1,2,3,4].map(lv=>{ const ks=PAIRS.filter(k=>pairLevel(k)===lv); return ks.length ? `<div class="sub2">${LEVEL[lv]}</div>`+
-        ks.map(k=>`<label class="ck" ${tipA(k.replace("-"," ↔ ")+": "+xferDoc({type:k.split("-")[0],state:"X"},{type:k.split("-")[1],state:"X"}).split(";")[0])}><input type="checkbox" data-pt="${k}" ${S.ptypes.has(k)?"checked":""}> ${k.replace("-"," ↔ ")}<span class="i">ⓘ</span></label>`).join("") : ""; }).join("")}
+        ks.map(k=>`<label class="ck" ${tipA(k.replace("-"," ↔ ")+": "+xferDoc({type:k.split("-")[0],state:"X"},{type:k.split("-")[1],state:"X"}).split(";")[0]+(lv===3?". Reverse direction is level 4 (purchase return).":"."))}><input type="checkbox" data-pt="${k}" ${S.ptypes.has(k)?"checked":""}> ${k.replace("-"," ↔ ")}<span class="i">ⓘ</span></label>`).join("") : ""; }).join("")}
     ${tcount.UNKNOWN?`<label class="ck"><input type="checkbox" data-pt="UNKNOWN" ${S.ptypes.has("UNKNOWN")?"checked":""}> Pairs with an unknown store type</label>`:""}
     <div class="msh"><span></span><span><a id="ptAll">all</a><a id="ptNone">none</a></span></div>`, false,
     "Ownership model from the store name: COCO / FOCO = company operated, COFO / FOFO = franchise operated.");
