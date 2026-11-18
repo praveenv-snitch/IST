@@ -248,6 +248,15 @@ WHERE om.BRANCH_CODE NOT IN ({EXCL_BRANCHES})
 GROUP BY 1
 """
 
+# Styles currently on display (front office) per store. LOCATION_WISE_INV_NEW is a LIVE snapshot (not historical):
+# SKU group = size SKU without the last '-' part; any size in FRONT_OFFICE = on display
+DISP_SQL = """
+SELECT DISTINCT TRY_TO_NUMBER(BRANCH_CODE) BC, UPPER(REGEXP_REPLACE(SKU,'-[^-]+$','')) SKU
+FROM SNITCH_DB.MAPLEMONK.LOCATION_WISE_INV_NEW
+WHERE UPPER(SIMPLIFIED_LOCATION) = 'FRONT_OFFICE' AND COALESCE(INVENTORY_TOTAL,0) > 0
+  AND SNAPSHOT_DATE = (SELECT MAX(SNAPSHOT_DATE) FROM SNITCH_DB.MAPLEMONK.LOCATION_WISE_INV_NEW)
+"""
+
 # Warehouse pivotal stock + actual size-level SKU codes per SKU group
 WH_SQL = """
 SELECT UPPER(REGEXP_SUBSTR("Item SkuCode",'^[^-]+-[^-]+')) SKU,
@@ -296,7 +305,7 @@ try:
         cur.execute(sql)
         return cur.fetch_pandas_all()
     df_base, df_store, df_wh = q(BASE_SQL), q(STORE_SQL), q(WH_SQL)
-    df_size, df_fill = q(SIZE_SQL), q(FILL_SQL)
+    df_size, df_fill, df_disp = q(SIZE_SQL), q(FILL_SQL), q(DISP_SQL)
 finally:
     ctx.close()
 EXCL_CATS = {'ACCESSORIES','BAGS','BELTS','LUGGAGE','PERFUMES','SHOES','SUNGLASSES'}
@@ -355,9 +364,11 @@ for r in df_size.itertuples():
         continue
     a = size_sales.setdefault((int(r.BC), r.SKU), [0] * 10)
     a[slot] += _i(r.QTY)
+disp = {(int(r.BC), r.SKU) for r in df_disp.itertuples() if r.BC is not None and not pd.isna(r.BC)}
+print("  store-styles on display (front office, live): %d" % len(disp))
 def _days(v): return -1 if v is None or pd.isna(v) else max(0, _i(v))   # -1 = unknown / never
 rows = []   # [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf(0 = same as u),
-            #  lastSaleDays, inwSrc(0 B2B,1 first order,2 first stock,-1 none), sizeSales30(0 = none)]
+            #  lastSaleDays, inwSrc(0 B2B,1 first order,2 first stock,-1 none), sizeSales30(0 = none), onDisplay(1/0)]
 for r in df_base.itertuples(index=False):
     d = r._asdict()
     u, p = [_i(d[c]) for c in U], [_i(d[c]) for c in P]
@@ -366,7 +377,8 @@ for r in df_base.itertuples(index=False):
                  _i(d["STR_DEN"]), _days(d["INW_DAYS"]),
                  0 if p == u else p,           # sparse: only rows with JIT carry a shelf array
                  _days(d["LAST_SALE_DAYS"]), _i(d["INW_SRC"]),
-                 size_sales.get((int(d["BC"]), d["SKU"]), 0)])
+                 size_sales.get((int(d["BC"]), d["SKU"]), 0),
+                 1 if (int(d["BC"]), d["SKU"]) in disp else 0])
 
 payload = {"stores": stores, "skus": skus, "cats": cats, "rows": rows, "uncat": uncat,
            "built": datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")}
@@ -507,14 +519,14 @@ function xferDoc(d,r){                                           // compliance t
   return "Store type unknown - check manually";
 }
 const SK = D.skus.map(s=>({code:s[0],cat:s[1],plus:s[2],num:s[3],wh:[s[4],s[5],s[6],s[7]]}));
-// rows: [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf, lastSaleDays, inwSrc, sizeSales30]
+// rows: [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf, lastSaleDays, inwSrc, sizeSales30, onDisplay]
 const R = D.rows.map(r=>({st:r[0],sk:r[1],u:r.slice(2,12),l30:r[12],l90:r[13],ros:r[14]/1000,
-  sn:r[15],sd:r[16],str:r[16]>0?r[15]/r[16]:0,inw:r[17],p:r[18]||r.slice(2,12),lsd:r[19]??-1,isrc:r[20]??-1,zs:r[21]||null}));
+  sn:r[15],sd:r[16],str:r[16]>0?r[15]/r[16]:0,inw:r[17],p:r[18]||r.slice(2,12),lsd:r[19]??-1,isrc:r[20]??-1,zs:r[21]||null,disp:r[22]===1}));
 // u = store+JIT (decides cut/full), p = on-shelf only (what a donor can physically send)
 R.forEach(r=>{ r.avail=r.u.reduce((a,b)=>a+b,0); r.shelf=r.p.reduce((a,b)=>a+b,0); });
 const STIDX = new Map(ST.map((s,i)=>[s.bc,i])), SKIDX = new Map(SK.map((s,i)=>[s.code,i]));
 const Z10 = Array(10).fill(0);
-const blankRow = (st,sk)=>({st,sk,u:Z10.slice(),p:Z10.slice(),l30:0,l90:0,ros:0,sn:0,sd:0,str:0,inw:-1,lsd:-1,isrc:-1,zs:null,avail:0,shelf:0,blank:true});
+const blankRow = (st,sk)=>({st,sk,u:Z10.slice(),p:Z10.slice(),l30:0,l90:0,ros:0,sn:0,sd:0,str:0,inw:-1,lsd:-1,isrc:-1,zs:null,disp:false,avail:0,shelf:0,blank:true});
 const CITIES = [...new Set(ST.map(s=>s.city))].sort(), CLUS = [...new Set(ST.map(s=>s.clu))].sort();
 
 // ---------- state (one per page) ----------
@@ -524,7 +536,7 @@ const mkState = page=>({
   dirty:false, ran:false,                                   // custom: run only on button
   scen:{1:true,2:true,3:true,4:true},
   win:30, win2:90, inwDays:60,                              // no-sale windows (S1/S3/S4, S2) + inward age
-  f:{whCut:"any", cluCut:"any", ecoCut:"any", dnrCut:"any", rcvCut:"any", rcvFull:"any", nrc:"any"},
+  f:{whCut:"any", cluCut:"any", ecoCut:"any", dnrCut:"any", rcvCut:"any", rcvFull:"any", nrc:"any", dnrDisp:"any"},
   rcvStrRule:true, rcvNeedSales:true, s3Full:false,
   alloc:{n:3, repeat:true, strengthen:true, fillMax:115},
   ptypes:new Set([...PAIRS,"UNKNOWN"]),                     // allowed store-type pairs (all by default)
@@ -618,7 +630,7 @@ function run(){
         .forEach((r,i)=> r.srank=i+1);
       const netStr = sum(p.rows.map(r=>r.sn)) / (sum(p.rows.map(r=>r.sd)) || 1);
       const inwOk = r=> r.inw<0 || r.inw >= S.inwDays;
-      const dnrBase = r=> dnrStOk(ST[r.st]) && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc);
+      const dnrBase = r=> dnrStOk(ST[r.st]) && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc) && triOk(S.f.dnrDisp, r.disp);
       const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut);
       const qualified = forced ? p.rows.filter(rcvBase)
         : p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
@@ -855,7 +867,8 @@ function buildControls(){
     ${msHead("msCat","Categories")}${msBox("msCat", D.cats.map((c,i)=>[i,c]), S.cats)}`, false);
   const dnrCard = card("dnr","Donor rules",`
     ${triRow("dnrCut","Donor is cut","Yes = only broken-set donors; No = only full-set donors.")}
-    ${triRow("nrc","Donor is NRC","NRC = broken set the warehouse can't refill.")}`, false);
+    ${triRow("nrc","Donor is NRC","NRC = broken set the warehouse can't refill.")}
+    ${triRow("dnrDisp","SKU is currently on display","Yes = donor has the style on display (any size in FRONT_OFFICE, LOCATION_WISE_INV_NEW); No = not on display (back of house only). Live snapshot, not historical.")}`, false);
   const rcvCard = card("rcv","Receiver rules",`
     ${triRow("rcvCut","Receiver is cut","Yes = only send to broken-set stores; No = only to full-set stores.")}
     ${triRow("rcvFull","Receiver becomes full size","Keep only lines where the receiver ends with a full size set (Yes) or still broken (No). Same as the result filter above the table.")}
@@ -988,12 +1001,12 @@ function kpis(){
     .map(([l,v,t])=>`<div class="kpi" ${tipA(t)}><div class="l">${l} <span class="i">ⓘ</span></div><div class="v">${v}</div></div>`).join("");
 }
 const COLS = [["scn","Scn"],["ph","Phase"],["dbc","Donor BC"],["dst","Donor store"],["rbc","Rcv BC"],["rst","Receiver store"],
-  ["code","SKU code"],["qty","Qty",1],["cat","Category"],["rank","R#",1],["dsz","Donor shelf sizes"],["rsz","Rcv sizes (before)"],["full","Rcv full?"],["g","Group"],
+  ["code","SKU code"],["qty","Qty",1],["cat","Category"],["rank","R#",1],["dsz","Donor shelf sizes"],["rsz","Rcv sizes (before)"],["full","Rcv full?"],["ddisp","Donor on display?"],["g","Group"],
   ["dty","Donor type"],["rty","Rcv type"],["lvl","Transfer level"],["ss","Same state?"],["dstate","Donor state"],["rstate","Rcv state"],["doc","Document / treatment"]];
 const szStr = (u,sk)=> u.map((v,i)=>v>0?sizeLblI(sk,i)+":"+v:null).filter(Boolean).join(" ");
 function lineRow(l){ const sk=SK[l.sk], d=ST[l.d.st], r=ST[l.r.st];
   return {scn:l.scn,ph:PH[phOf(l)],g:l.g,dbc:d.bc,dst:d.name,rbc:r.bc,rst:r.name,code:sizeCode(sk,l.i),cat:D.cats[sk.cat],qty:l.qty,rank:l.rank,
-          dsz:szStr(l.d.p,sk),rsz:szStr(l.r.u,sk),full:l.full?"Yes":"No",
+          dsz:szStr(l.d.p,sk),rsz:szStr(l.r.u,sk),full:l.full?"Yes":"No",ddisp:l.d.disp?"Yes":"No",
           dty:d.type,rty:r.type,lvl:LEVEL[xferLevel(d.type,r.type)],ss:ssLbl(d,r),dstate:d.state,rstate:r.state,doc:xferDoc(d,r)}; }
 function sortRows(rows){ const {col,dir}=S.sort; return rows.sort((a,b)=> (a[col]>b[col]?1:a[col]<b[col]?-1:0)*dir); }
 function table(cols,rows,limit){
@@ -1051,6 +1064,7 @@ function logicHTML(){
      `Every donor must have the units <b>on the shelf</b> (JIT stock can't be sent) and its <b>first</b> inward of the style must be at least <b>${S.inwDays}</b> days old (replen inwards don't reset it).`,
      "In S1–S3 the group's best store for the style (highest STR) never gives stock.",
      tri(S.f.dnrCut,"Only donors with a broken set.","Only donors with a full set."), tri(S.f.nrc,"Only NRC donors.","Only non-NRC donors."),
+     tri(S.f.dnrDisp,"Only donors that have the style on display right now (front office, live data).","Only donors that don't have the style on display right now (live data)."),
      !CU && (S.geo.dnrCity||S.geo.dnrClu||S.geo.dnrSt) ? "Donors are limited to the cities / clusters / stores ticked in Donor geography." : null ].filter(Boolean);
   const rc = [ forced ? "Any picked receiver (sales and STR rules are skipped)." : null,
      !forced && S.rcvNeedSales ? "Receiver must have sold the style in the last 30 days." : null,
@@ -1157,6 +1171,7 @@ function analysisHTML(){
     ["Inward date","Oldest of: first B2B inward, first day the store had stock of the style, FIRST_ORDER_DATE. Replen inwards don't reset it."],
     ["Store type","2nd part of the store name (SNITCH - COCO - …). State from OFFLINE_MASTER.STATE."],
     ["No sales in N days","Days since the last offline sale ≥ N (never sold counts as no sales)."],
+    ["On display","Store has any size of the style in FRONT_OFFICE (LOCATION_WISE_INV_NEW, SKU group = SKU code without the last '-' part). Live snapshot at build time, not historical."],
     ["Group top store","Rank 1 in the group for the style by STR, then L30 sales, then ROS, then stock."]],1)}`;
 }
 
