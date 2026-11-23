@@ -281,7 +281,7 @@ FROM g LEFT JOIN c ON c.BC = g.BC AND c.CAT = g.CAT
 WHERE g.BASE_STOCK > 0 AND g.MIX > 0
 """
 
-# Store x style pairs that must not be sent to that store (same list the FO outlet queries respect)
+# Store x style pairs that must not be sent to that store
 EXCL_LIST_SQL = """
 SELECT DISTINCT TRY_CAST("Branch code" AS INT) BC, UPPER(TRIM("SKU GROUP")) SKU
 FROM SNITCH_DB.MAPLEMONK.EXCLUDE_LIST
@@ -465,7 +465,7 @@ label.ck{display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer}
 input.full,textarea.full{width:100%;margin-top:4px}textarea.full{resize:vertical}
 .num{display:flex;align-items:center;gap:7px;padding:3px 0}.num span{flex:1}.num input[type=number]{width:64px;border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px}
 .ms{border:1px solid var(--line);border-radius:8px;max-height:130px;overflow:auto;padding:4px 6px;margin-top:4px}
-.ms label{display:flex;gap:6px;align-items:center;padding:1px 0;font-size:12px}.ms label.hid{display:none}
+.ms label{display:flex;gap:6px;align-items:center;padding:1px 0;font-size:12px}.ms label.hid,.ms label.geoHid{display:none}
 .msh{display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-weight:600}
 .msh a{font-size:11px;color:var(--pri);cursor:pointer;font-weight:400;margin-left:6px}
 .sub2{font-size:11px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em;margin:8px 0 2px;font-weight:700}
@@ -940,7 +940,7 @@ function buildControls(){
     <label class="ck" ${tipA("Receiver's sell-through (L30 sales / opening stock) must beat the group's for this style.")}><input type="checkbox" id="rcvStr" ${S.rcvStrRule?"checked":""}> Receiver STR &gt; group STR<span class="i">ⓘ</span></label>
     <label class="ck" ${tipA("Receiver must have sold the style in the last 30 days.")}><input type="checkbox" id="rcvSales" ${S.rcvNeedSales?"checked":""}> Receiver has L30 sales<span class="i">ⓘ</span></label>
     <label class="ck" ${tipA("S3 only: send only to stores that already hold a full size set.")}><input type="checkbox" id="s3Full" ${S.s3Full?"checked":""}> S3: receiver must already be full<span class="i">ⓘ</span></label>
-    <label class="ck" ${tipA("EXCLUDE_LIST (store × style, refreshed daily): never send a listed style to that store - same rule the FO outlet queries use. Donating is not affected.")}><input type="checkbox" id="useExcl" ${S.useExcl?"checked":""}> Respect exclude list (receivers)<span class="i">ⓘ</span></label>`, false);
+    <label class="ck" ${tipA("EXCLUDE_LIST (store × style, refreshed daily): never send a listed style to that store. Donating is not affected.")}><input type="checkbox" id="useExcl" ${S.useExcl?"checked":""}> Respect exclude list (receivers)<span class="i">ⓘ</span></label>`, false);
   const allocCard = card("alloc","Allocation (how units are split)",`
     ${CU?"":`<div class="row" ${tipA("Maximum stores one donor sends a style to. Ranked by 1) missing sizes the donor can fill, 2) size ROS of those sizes, 3) distance; tie: style STR.")}><span>Receivers per donor<span class="i">ⓘ</span></span>
       <div class="seg" id="nRcv" style="width:170px">${[1,2,3,4,5].map(n=>`<button data-v="${n}" class="${A.n===n?"on":""}">${n}</button>`).join("")}</div></div>`}
@@ -969,14 +969,28 @@ function buildControls(){
     "Ownership model from the store name: COCO / FOCO = company operated, COFO / FOFO = franchise operated.");
   const g=S.geo, st=storeItems();
   const geoCard = side=> card(side+"Geo", side==="dnr"?"Donor geography":"Receiver geography",`
-    ${msHead(side+"City","Cities")}${msBox("ms_"+side+"City", CITIES.map(c=>[c,c]), g[side+"City"])}
     ${msHead(side+"Clu","Clusters")}${msBox("ms_"+side+"Clu", CLUS.map(c=>[c,c]), g[side+"Clu"])}
+    ${msHead(side+"City","Cities")}${msBox("ms_"+side+"City", CITIES.map(c=>[c,c]), g[side+"City"])}
     ${msHead(side+"St","Stores")}${msBox("ms_"+side+"St", st, g[side+"St"], true)}`, false,
-    "A store must match all three: its city, its cluster and the store itself must be ticked.");
+    "Pick clusters first: the city and store lists then only show what is inside them (and stores only those of the ticked cities). A store must match all three ticks.");
   $("#ctl").innerHTML = (CU ? customCard() : typeCard) + ptCard + scenCard + allocCard + rcvCard + dnrCard + capCard + prodCard
     + (CU ? "" : geoCard("dnr") + geoCard("rcv"))
     + `<button class="btn full" id="reset">Reset ${CU?"Custom IST":"Auto IST"}</button>`;
   wire();
+  if(!CU){ narrowGeo("dnr"); narrowGeo("rcv"); }
+}
+// cascade the geography lists: ticked clusters -> only their cities and stores are shown;
+// ticked cities -> only their stores. Nothing ticked / all ticked = show everything.
+const CITY_CLU = (()=>{ const m=new Map(); ST.forEach(s=> (m.get(s.city)||m.set(s.city,new Set()).get(s.city)).add(s.clu)); return m; })();
+function narrowGeo(side){
+  const clu=S.geo[side+"Clu"], city=S.geo[side+"City"];
+  const cluOn = c=> !clu || !clu.size || clu.has(c), cityOn = c=> !city || !city.size || city.has(c);
+  const box=id=> $("#ms_"+side+id);
+  if(!box("City")) return;
+  box("City").querySelectorAll("label").forEach(l=>{ const v=l.querySelector("input").value;
+    l.classList.toggle("geoHid", ![...(CITY_CLU.get(v)||[])].some(cluOn)); });
+  box("St").querySelectorAll("label").forEach(l=>{ const st=ST[STIDX.get(+l.querySelector("input").value)];
+    l.classList.toggle("geoHid", !st || !cluOn(st.clu) || !cityOn(st.city)); });
 }
 function readMs(id, num){ const box=$("#"+id), all=[...box.querySelectorAll("input")], on=all.filter(x=>x.checked).map(x=>num?+x.value:x.value);
   return on.length===all.length ? null : new Set(on); }
@@ -1025,11 +1039,11 @@ function wire(){
   const ptSet = v=>{ c.querySelectorAll("[data-pt]").forEach(x=>{ x.checked=v; v ? S.ptypes.add(x.dataset.pt) : S.ptypes.delete(x.dataset.pt); }); recompute(); };
   on("ptAll","onclick",()=>ptSet(true)); on("ptNone","onclick",()=>ptSet(false));
   const msRead=()=>{ const cs=readMs("msCat",true); S.cats = cs || new Set(D.cats.map((_,i)=>i));
-    if(!CU) ["dnr","rcv"].forEach(s=>{ S.geo[s+"City"]=readMs("ms_"+s+"City"); S.geo[s+"Clu"]=readMs("ms_"+s+"Clu"); S.geo[s+"St"]=readMs("ms_"+s+"St",true); });
+    if(!CU) ["dnr","rcv"].forEach(s=>{ S.geo[s+"City"]=readMs("ms_"+s+"City"); S.geo[s+"Clu"]=readMs("ms_"+s+"Clu"); S.geo[s+"St"]=readMs("ms_"+s+"St",true); narrowGeo(s); });
     recompute(); };
   c.querySelectorAll(".ms[id^=ms]").forEach(b=> b.onchange=msRead);
   c.querySelectorAll("[data-all],[data-none]").forEach(a=>a.onclick=()=>{ const id=a.dataset.all||a.dataset.none, box=$("#"+(id==="msCat"?id:"ms_"+id));
-    box.querySelectorAll("label:not(.hid) input").forEach(x=>x.checked=!!a.dataset.all); msRead(); });
+    box.querySelectorAll("label:not(.hid):not(.geoHid) input").forEach(x=>x.checked=!!a.dataset.all); msRead(); });
   c.querySelectorAll("[data-ms]").forEach(inp=> inp.oninput=()=>{ const q=inp.value.toLowerCase();
     $("#"+inp.dataset.ms).querySelectorAll("label").forEach(l=> l.classList.toggle("hid", !!q && !l.textContent.toLowerCase().includes(q))); });
   $("#reset").onclick=()=>{ if(CU) SC=mkState("custom"); else SA=mkState("auto"); setPage(S.page); };
