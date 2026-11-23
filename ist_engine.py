@@ -257,6 +257,37 @@ WHERE UPPER(SIMPLIFIED_LOCATION) = 'FRONT_OFFICE' AND COALESCE(INVENTORY_TOTAL,0
   AND SNAPSHOT_DATE = (SELECT MAX(SNAPSHOT_DATE) FROM SNITCH_DB.MAPLEMONK.LOCATION_WISE_INV_NEW)
 """
 
+# Category fill per store = store inventory of the category / (BASE_STOCK x CATEGORY_MIX) from GS_SHEET3.
+# Category per style uses the same rule as BASE_SQL, so it lines up with GS_SHEET3's category names.
+CATFILL_SQL = f"""
+WITH om AS (
+    SELECT BRANCH_CODE::INT BC, UPPER(SKU_GROUP) s, NEW_CATEGORY, COALESCE(INVENTORY,0) INV
+    FROM SNITCH_DB.MAPLEMONK.OFFLINE_MASTER
+    WHERE BRANCH_CODE NOT IN ({EXCL_BRANCHES}) AND MARKETPLACE_MAPPED NOT IN ({EXCL_MARKETPLACES})
+),
+style_cat AS (              -- same per-style category rule as BASE_SQL (master value first, prefix if blank)
+    SELECT s, COALESCE(nc, {CATEGORY_CASE}) CAT
+    FROM (SELECT s, MODE(UPPER(NULLIF(TRIM(NEW_CATEGORY),''))) nc,
+                 CASE WHEN s LIKE 'MP-4%' THEN SUBSTR(s,4) WHEN s LIKE 'MP-%' THEN '4M'||SUBSTR(s,4) ELSE s END b
+          FROM om GROUP BY 1)
+),
+c AS (SELECT om.BC, sc.CAT, SUM(om.INV) INV FROM om JOIN style_cat sc USING (s) GROUP BY 1, 2),
+g AS (SELECT TRY_TO_NUMBER(STORE_CODE) BC, UPPER(TRIM(CATEGORY)) CAT,
+             MAX(TRY_TO_NUMBER(TO_VARCHAR(BASE_STOCK))) BASE_STOCK,
+             MAX(TRY_TO_NUMBER(TO_VARCHAR(CATEGORY_MIX),10,4)) MIX
+      FROM SNITCH_DB.MAPLEMONK.GS_SHEET3 GROUP BY 1, 2)
+SELECT g.BC, g.CAT, COALESCE(c.INV,0) INV, g.BASE_STOCK, g.MIX
+FROM g LEFT JOIN c ON c.BC = g.BC AND c.CAT = g.CAT
+WHERE g.BASE_STOCK > 0 AND g.MIX > 0
+"""
+
+# Store x style pairs that must not be sent to that store (same list the FO outlet queries respect)
+EXCL_LIST_SQL = """
+SELECT DISTINCT TRY_CAST("Branch code" AS INT) BC, UPPER(TRIM("SKU GROUP")) SKU
+FROM SNITCH_DB.MAPLEMONK.EXCLUDE_LIST
+WHERE TRY_CAST("Branch code" AS INT) IS NOT NULL AND "SKU GROUP" IS NOT NULL
+"""
+
 # Warehouse pivotal stock + actual size-level SKU codes per SKU group
 WH_SQL = """
 SELECT UPPER(REGEXP_SUBSTR("Item SkuCode",'^[^-]+-[^-]+')) SKU,
@@ -306,6 +337,7 @@ try:
         return cur.fetch_pandas_all()
     df_base, df_store, df_wh = q(BASE_SQL), q(STORE_SQL), q(WH_SQL)
     df_size, df_fill, df_disp = q(SIZE_SQL), q(FILL_SQL), q(DISP_SQL)
+    df_catfill, df_excl = q(CATFILL_SQL), q(EXCL_LIST_SQL)
 finally:
     ctx.close()
 EXCL_CATS = {'ACCESSORIES','BAGS','BELTS','LUGGAGE','PERFUMES','SHOES','SUNGLASSES'}
@@ -380,7 +412,25 @@ for r in df_base.itertuples(index=False):
                  size_sales.get((int(d["BC"]), d["SKU"]), 0),
                  1 if (int(d["BC"]), d["SKU"]) in disp else 0])
 
+# category fill % per store, aligned to `cats` (-1 = no mix / base stock -> unknown, allowed)
+catfill = [[-1] * len(cats) for _ in stores]
+for r in df_catfill.itertuples():
+    si, ci = st_idx.get(_i(r.BC)), cat_idx.get(_s(r.CAT))
+    target = float(r.BASE_STOCK) * float(r.MIX)
+    if si is not None and ci is not None and target > 0:
+        catfill[si][ci] = int(round(float(r.INV or 0) * 100 / target))
+# EXCLUDE_LIST as [store index, [sku indexes]] - only pairs the page knows
+excl_map = {}
+for r in df_excl.itertuples():
+    si, ki = st_idx.get(_i(r.BC)), sku_idx.get(_s(r.SKU))
+    if si is not None and ki is not None:
+        excl_map.setdefault(si, []).append(ki)
+excl = [[si, sorted(set(v))] for si, v in sorted(excl_map.items())]
+print("  category fill cells known: %d | exclude-list pairs loaded: %d"
+      % (sum(v >= 0 for row in catfill for v in row), sum(len(v) for _, v in excl)))
+
 payload = {"stores": stores, "skus": skus, "cats": cats, "rows": rows, "uncat": uncat,
+           "catfill": catfill, "excl": excl,
            "built": datetime.now(pytz.timezone("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")}
 data_json = json.dumps(payload, separators=(",", ":"))
 
@@ -528,6 +578,12 @@ const STIDX = new Map(ST.map((s,i)=>[s.bc,i])), SKIDX = new Map(SK.map((s,i)=>[s
 const Z10 = Array(10).fill(0);
 const blankRow = (st,sk)=>({st,sk,u:Z10.slice(),p:Z10.slice(),l30:0,l90:0,ros:0,sn:0,sd:0,str:0,inw:-1,lsd:-1,isrc:-1,zs:null,disp:false,avail:0,shelf:0,blank:true});
 const CITIES = [...new Set(ST.map(s=>s.city))].sort(), CLUS = [...new Set(ST.map(s=>s.clu))].sort();
+// category fill % per store x category (stock / (BASE_STOCK x CATEGORY_MIX)); -1 = no mix -> unknown, allowed
+const CF = D.catfill || [];
+const catFill = (st,cat)=> CF[st] && CF[st][cat]!=null ? CF[st][cat] : -1;
+// EXCLUDE_LIST: style must not be sent to that store
+const EXCL = new Set(); (D.excl||[]).forEach(([s,ks])=> ks.forEach(k=> EXCL.add(s*100000+k)));
+const isExcl = (st,sk)=> EXCL.has(st*100000+sk);
 
 // ---------- state (one per page) ----------
 const mkState = page=>({
@@ -538,7 +594,8 @@ const mkState = page=>({
   win:30, win2:90, inwDays:60,                              // no-sale windows (S1/S3/S4, S2) + inward age
   f:{whCut:"any", cluCut:"any", ecoCut:"any", dnrCut:"any", rcvCut:"any", rcvFull:"any", nrc:"any", dnrDisp:"any"},
   rcvStrRule:true, rcvNeedSales:true, s3Full:false,
-  alloc:{n:3, repeat:true, strengthen:true, fillMax:115},
+  alloc:{n:3, repeat:true, strengthen:true, fillMax:115, catMax:100},
+  useExcl:true,                                             // respect EXCLUDE_LIST for receivers
   ptypes:new Set([...PAIRS,"UNKNOWN"]),                     // allowed store-type pairs (all by default)
   caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, laneMax:{on:false,v:200}, laneRows:{on:false,v:2}, styleMin:{on:false,v:3},
         lineMin:{on:false,v:1}, lineMax:{on:false,v:10}, skuMax:{on:false,v:20}, rcvMaxUnits:{on:false,v:300}},
@@ -579,7 +636,7 @@ function run(){
   const N = CU ? Infinity : A.n;                  // receivers per donor
   const dnrStOk = st=> CU ? cs.dnr.has(st.bc) : geoOk(st,"dnr");
   const rcvStOk = st=> CU ? cs.rcv.has(st.bc) : geoOk(st,"rcv");
-  const empty = ()=> Object.assign([], {stats:{fun:{}, cutBefore:0, pools:0, poolsSmall:0, passes:0, blocked:0, typeBlocked:0}});
+  const empty = ()=> Object.assign([], {stats:{fun:{}, cutBefore:0, pools:0, poolsSmall:0, passes:0, blocked:0, typeBlocked:0, exclRcv:0, p2Store:new Set(), p2Cat:new Set()}});
   if(CU && !csReady()) return empty();
 
   // 1) pool rows by (group, sku)
@@ -604,7 +661,7 @@ function run(){
   // 2) one full planning pass. blk = store pairs / pair-styles / pair-lines blocked by min rules of earlier passes.
   //    Max caps are enforced while giving, so units over a cap flow on to the next ranked receiver.
   const plan = blk=>{
-    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0};
+    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0, exclRcv:0, p2Store:new Set(), p2Cat:new Set()};
     const fi = k=> stats.fun[k]=(stats.fun[k]||0)+1;
     const lines = [];
     const live = new Map();     // live receiver stock per (store,sku): later donors see earlier fills
@@ -631,7 +688,9 @@ function run(){
       const netStr = sum(p.rows.map(r=>r.sn)) / (sum(p.rows.map(r=>r.sd)) || 1);
       const inwOk = r=> r.inw<0 || r.inw >= S.inwDays;
       const dnrBase = r=> dnrStOk(ST[r.st]) && triOk(S.f.dnrCut, r.cut) && triOk(S.f.nrc, r.nrc) && triOk(S.f.dnrDisp, r.disp);
-      const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut);
+      const listed = r=> S.useExcl && isExcl(r.st, p.sk);
+      if(S.useExcl) stats.exclRcv += p.rows.filter(r=> rcvStOk(ST[r.st]) && listed(r)).length;
+      const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut) && !listed(r);
       const qualified = forced ? p.rows.filter(rcvBase)
         : p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
 
@@ -695,7 +754,13 @@ function run(){
       // Phase 2 - strengthen: +1 set per receiver per round, R1..RN, back to R1 until the donor runs out
       if(A.strengthen) for(const j of jobs){
         if(!sum(j.left)) continue;
-        const ok = r=> other(j,r) && !isCutU(liveU(r),plus) && (forced || (r.l30>0 && (ST[r.st].fill<0 || ST[r.st].fill < A.fillMax)));
+        const ok = r=>{ if(!other(j,r) || isCutU(liveU(r),plus)) return false;
+          if(forced) return true;                                          // custom forced SKUs skip the phase-2 gates
+          if(!(r.l30>0)) return false;
+          const k = r.st+"#"+p.sk, sf = ST[r.st].fill, cf = catFill(r.st, sk.cat);
+          if(!(sf<0 || sf < A.fillMax)){ stats.p2Store.add(k); return false; }   // store over its fill limit
+          if(!(cf<0 || cf < A.catMax)){ stats.p2Cat.add(k); return false; }      // style's category over its fill limit
+          return true; };
         const keep = j.used.filter(ok);
         const fresh = rank(j, j.pool.filter(r=> ok(r) && !j.used.includes(r)), false).slice(0, Math.max(0, N - j.used.length));
         const list = [...keep, ...fresh]; if(!list.length) continue;
@@ -874,12 +939,14 @@ function buildControls(){
     ${triRow("rcvFull","Receiver becomes full size","Keep only lines where the receiver ends with a full size set (Yes) or still broken (No). Same as the result filter above the table.")}
     <label class="ck" ${tipA("Receiver's sell-through (L30 sales / opening stock) must beat the group's for this style.")}><input type="checkbox" id="rcvStr" ${S.rcvStrRule?"checked":""}> Receiver STR &gt; group STR<span class="i">ⓘ</span></label>
     <label class="ck" ${tipA("Receiver must have sold the style in the last 30 days.")}><input type="checkbox" id="rcvSales" ${S.rcvNeedSales?"checked":""}> Receiver has L30 sales<span class="i">ⓘ</span></label>
-    <label class="ck" ${tipA("S3 only: send only to stores that already hold a full size set.")}><input type="checkbox" id="s3Full" ${S.s3Full?"checked":""}> S3: receiver must already be full<span class="i">ⓘ</span></label>`, false);
+    <label class="ck" ${tipA("S3 only: send only to stores that already hold a full size set.")}><input type="checkbox" id="s3Full" ${S.s3Full?"checked":""}> S3: receiver must already be full<span class="i">ⓘ</span></label>
+    <label class="ck" ${tipA("EXCLUDE_LIST (store × style, refreshed daily): never send a listed style to that store - same rule the FO outlet queries use. Donating is not affected.")}><input type="checkbox" id="useExcl" ${S.useExcl?"checked":""}> Respect exclude list (receivers)<span class="i">ⓘ</span></label>`, false);
   const allocCard = card("alloc","Allocation (how units are split)",`
     ${CU?"":`<div class="row" ${tipA("Maximum stores one donor sends a style to. Ranked by 1) missing sizes the donor can fill, 2) size ROS of those sizes, 3) distance; tie: style STR.")}><span>Receivers per donor<span class="i">ⓘ</span></span>
       <div class="seg" id="nRcv" style="width:170px">${[1,2,3,4,5].map(n=>`<button data-v="${n}" class="${A.n===n?"on":""}">${n}</button>`).join("")}</div></div>`}
     <label class="ck" ${tipA("After broken sets are made full, leftover units strengthen full sets: only stores that sold the SKU and whose fill rate is below the limit.")}><input type="checkbox" id="strengthen" ${A.strengthen?"checked":""}> Phase 2: strengthen full sets<span class="i">ⓘ</span></label>
     <div class="row" ${tipA("Fill rate = store apparel inventory / base stock (GS_SHEET3). Stores at or above this are not strengthened. Unknown base stock = allowed.")}><span>&nbsp;&nbsp;only if store fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="fillMax" value="${A.fillMax}"></div>
+    <div class="row" ${tipA("Category fill = store stock of the style's category / (base stock × category mix, GS_SHEET3). 100% = the planned share of that category is met. A full set is strengthened only while its category is below this. Categories without a mix = allowed. Use a high number (e.g. 999) to switch off.")}><span>&nbsp;&nbsp;only if category fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="catMax" value="${A.catMax}"></div>
     <label class="ck" ${tipA("On: keep giving +1 set per receiver per round (R1 to RN, then back to R1) until the donor runs out. Off: only one round.")}><input type="checkbox" id="repeat" ${A.repeat?"checked":""}> &nbsp;&nbsp;Repeat rounds until donor stock is used up<span class="i">ⓘ</span></label>`);
   const capCard = card("caps","Constraints (apply only when ticked)",`
     ${capRow("maxDnr","Max donors per receiver","Keeps a receiver's N biggest donors; others are re-planned.")}
@@ -943,11 +1010,12 @@ function wire(){
   }
   c.querySelectorAll("[data-scn]").forEach(x=>x.onchange=()=>{S.scen[x.dataset.scn]=x.checked; recompute();});
   const numIn=(id,set)=> on(id,"onchange",e=>{ set(Math.max(0,+e.target.value||0)); recompute(); });
-  numIn("win",v=>S.win=Math.max(1,v)); numIn("win2",v=>S.win2=Math.max(1,v)); numIn("inwDays",v=>S.inwDays=v); numIn("fillMax",v=>S.alloc.fillMax=v);
+  numIn("win",v=>S.win=Math.max(1,v)); numIn("win2",v=>S.win2=Math.max(1,v)); numIn("inwDays",v=>S.inwDays=v); numIn("fillMax",v=>S.alloc.fillMax=v); numIn("catMax",v=>S.alloc.catMax=v);
   c.querySelectorAll("[data-f]").forEach(x=>x.onchange=()=>{S.f[x.dataset.f]=x.value; recompute();});
   on("rcvStr","onchange",e=>{S.rcvStrRule=e.target.checked; recompute();});
   on("rcvSales","onchange",e=>{S.rcvNeedSales=e.target.checked; recompute();});
   on("s3Full","onchange",e=>{S.s3Full=e.target.checked; recompute();});
+  on("useExcl","onchange",e=>{S.useExcl=e.target.checked; recompute();});
   on("strengthen","onchange",e=>{S.alloc.strengthen=e.target.checked; recompute();});
   on("repeat","onchange",e=>{S.alloc.repeat=e.target.checked; recompute();});
   c.querySelectorAll("[data-cap]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.cap].on=x.checked; recompute();});
@@ -1069,6 +1137,7 @@ function logicHTML(){
   const rc = [ forced ? "Any picked receiver (sales and STR rules are skipped)." : null,
      !forced && S.rcvNeedSales ? "Receiver must have sold the style in the last 30 days." : null,
      !forced && S.rcvStrRule ? "Receiver's sell-through must be higher than the group's for that style." : null,
+     S.useExcl ? "Styles on EXCLUDE_LIST for a store are never sent to that store." : "EXCLUDE_LIST is ignored (switched off).",
      tri(S.f.rcvCut,"Only receivers with a broken set.","Only receivers with a full set."),
      !CU && (S.geo.rcvCity||S.geo.rcvClu||S.geo.rcvSt) ? "Receivers are limited to the ticked Receiver geography." : null ].filter(Boolean);
   const pr = [`Products: ${S.cats.size===D.cats.length?"all categories":S.cats.size+" of "+D.cats.length+" categories"}, ${({all:"regular and plus sizes",regular:"regular sizes only",plus:"plus sizes only"})[S.sizeType]}.`,
@@ -1084,7 +1153,7 @@ function logicHTML(){
   <ol><li>Most missing sizes this donor can fill</li><li>Highest size ROS for those sizes (size sales in the last 30 days ÷ 30)</li><li>Nearest store (pincode gap)</li></ol><p>Tie-breaker: the receiver's style STR, then its last-30-day sales of the style. ${CU?"All picked receivers are used.":`Each donor uses its top <b>${A.n}</b> receiver(s).`}</p>
   <h4>6. How units are split</h4><ol>
     <li><b>Phase 1 – Fill cut:</b> each broken-set receiver, in rank order, gets only the sizes it is missing, up to 1 set (XS 1 : S 2 : M 3 : L 3 : XL 2 : XXL 1; plus sizes 1 each of 3XL–6XL).</li>
-    <li>${A.strengthen?`<b>Phase 2 – Strengthen:</b> leftover units go to full-set receivers ${forced?"(no extra rule for forced SKUs)":`that sold the SKU in the last 30 days and whose store fill rate is below <b>${A.fillMax}%</b>`}: +1 set each, R1 → R${CU?"N":A.n}, ${A.repeat?"then back to R1, round after round until the donor runs out":"one round only"}.`:"<b>Phase 2 is off:</b> units left after Phase 1 stay with the donor."}</li>
+    <li>${A.strengthen?`<b>Phase 2 – Strengthen:</b> leftover units go to full-set receivers ${forced?"(no extra rule for forced SKUs)":`that sold the SKU in the last 30 days, whose store fill rate is below <b>${A.fillMax}%</b> and whose fill of that style's category is below <b>${A.catMax}%</b>`}: +1 set each, R1 → R${CU?"N":A.n}, ${A.repeat?"then back to R1, round after round until the donor runs out":"one round only"}.`:"<b>Phase 2 is off:</b> units left after Phase 1 stay with the donor."}</li>
     <li>Anything that no eligible receiver can take stays with the donor.</li></ol>
   <h4>7. Limits</h4>${li(caps.map(c=>c[0].toUpperCase()+c.slice(1)+"."))}
   ${caps.length?`<p class="note">Max limits are applied while allocating, so extra units go to the next ranked receiver. Min limits block the failing pair / style / line and the whole plan is re-run (${OUT_ALL.stats?.passes||1} pass(es), ${fmt(OUT_ALL.stats?.blocked||0)} blocked), so freed stock is re-allocated instead of just being dropped.</p>`:""}
@@ -1132,8 +1201,16 @@ function analysisHTML(){
   ${stbl(["Measure","Count"],[["Broken-set store-SKUs in the groups considered (before IST)",fmt(st.cutBefore||0)],
      ["Broken-set receivers that get stock",fmt(cutRcv.length)],["…of which become a full size set",fmt(nowFull)+" ("+pct(nowFull,cutRcv.length)+")"],
      ["…still broken after IST",fmt(cutRcv.length-nowFull)],["Full-set receivers strengthened",fmt(vals.filter(a=>!a.cut&&a.ph2).length)],
+     ["Receiver store-SKUs skipped: on EXCLUDE_LIST",S.useExcl?fmt(st.exclRcv||0):"off"],
+     ["Phase 2 receivers skipped: store fill ≥ "+S.alloc.fillMax+"%",fmt(st.p2Store?.size||0)],
+     ["Phase 2 receivers skipped: category fill ≥ "+S.alloc.catMax+"%",fmt(st.p2Cat?.size||0)],
      ["Style groups considered / skipped (fewer than 2 stores)",fmt(st.pools||0)+" / "+fmt(st.poolsSmall||0)]])}
   ${stbl(["Phase","Receiver store-SKUs","Units"],ph)}
+  <h4>Category fill by category (all stores)</h4>
+  <p class="note">Store stock of the category ÷ (base stock × category mix). Strengthen (phase 2) only goes to stores below ${S.alloc.catMax}% for the style's category.</p>
+  ${stbl(["Category","Stores with a mix","Avg fill","Stores below "+S.alloc.catMax+"%"], D.cats.map((c,ci)=>{
+      const v=ST.map((_,si)=>catFill(si,ci)).filter(x=>x>=0);
+      return [esc(c), v.length?fmt(v.length):"-", v.length?Math.round(sum(v)/v.length)+"%":"no mix (allowed)", v.length?fmt(v.filter(x=>x<S.alloc.catMax).length):"-"]; }))}
   <h4>Scenarios compared</h4>
   ${stbl(["","S1","S2","S3","S4"],[
     ["Donor size set","Broken","Full","Broken","Broken"],["Warehouse can refill?","No (NRC)","Any","Yes","No (NRC)"],
@@ -1166,6 +1243,8 @@ function analysisHTML(){
     ["Size ROS","Size sales in the last 30 days ÷ 30, summed over the sizes being sent (ranks receivers for sizes)."],
     ["ROS","FINAL_ROS from OFFLINE_MASTER (rate of sale)."],
     ["Fill rate","Store apparel inventory ÷ BASE_STOCK (GS_SHEET3) × 100."],
+    ["Category fill","Store stock of the category ÷ (BASE_STOCK × CATEGORY_MIX) × 100 (GS_SHEET3). 100% = planned category share met; no mix = allowed."],
+    ["Exclude list","SNITCH_DB.MAPLEMONK.EXCLUDE_LIST (Branch code × SKU GROUP): listed styles are never sent to that store."],
     ["Distance","|pincode difference| between the two stores (unknown pincode = neutral)."],
     ["1 set","XS 1, S 2, M 3, L 3, XL 2, XXL 1 (12 units). Plus: 1 each of 3XL–6XL."],
     ["Inward date","Oldest of: first B2B inward, first day the store had stock of the style, FIRST_ORDER_DATE. Replen inwards don't reset it."],
