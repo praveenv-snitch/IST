@@ -439,7 +439,7 @@ data_json = json.dumps(payload, separators=(",", ":"))
 # ============================
 HTML = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Snitch IST Engine</title>
+<title>Snitch IST Engine</title>__FAVICON__
 <style>
 :root{--bg:#f5f6f8;--card:#fff;--ink:#1d2433;--mute:#6b7385;--line:#e3e6ec;--acc:#111827;--chip:#eef1f6;--pri:#2563eb}
 *{box-sizing:border-box}body{margin:0;font:13px/1.4 -apple-system,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink)}
@@ -471,7 +471,9 @@ input.full,textarea.full{width:100%;margin-top:4px}textarea.full{resize:vertical
 .sub2{font-size:11px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em;margin:8px 0 2px;font-weight:700}
 .tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--chip)}
 .s1{background:#fde7e9;color:#a50e0e}.s2{background:#fef3e0;color:#9a5300}.s3{background:#e6f4ea;color:#0d652d}.s4{background:#e8f0fe;color:#174ea6}.s5{background:#f3e8ff;color:#6b21a8}
-.p1{background:#fff7ed;color:#9a3412}.p2{background:#ecfeff;color:#155e75}
+header h1.brand{display:flex;align-items:center;gap:10px}header h1.brand img{height:24px;width:auto;display:block}
+header h1.brand .wm{font-weight:800;letter-spacing:.14em}header h1.brand span:last-child{font-weight:600}
+.p1{background:#fff7ed;color:#9a3412}.p2{background:#ecfeff;color:#155e75}.p3{background:#f1f5f9;color:#334155}
 [data-tip]{cursor:help}[data-tip] .i{color:var(--mute);font-size:11px;margin-left:3px}
 #tip{position:fixed;z-index:50;max-width:320px;background:#111827;color:#f9fafb;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.45;pointer-events:none;display:none;box-shadow:0 6px 20px rgba(0,0,0,.25)}
 main{min-width:0}
@@ -502,7 +504,7 @@ td.n,th.n{text-align:right}tr:hover td{background:#fafcff}
 .doc ul{margin:4px 0 8px;padding-left:20px}.doc code{background:var(--chip);padding:1px 5px;border-radius:4px;font-size:12px}
 </style></head><body>
 <div id="tip"></div>
-<header><h1>Snitch IST Engine</h1>
+<header><h1 class="brand">__LOGO__<span>IST Engine</span></h1>
 <div class="seg" id="page"><button data-v="auto" class="on">Auto IST</button><button data-v="custom">Custom IST</button></div>
 <span class="sub" id="built"></span><span class="sp"></span>
 <button class="btn" id="dlDetail">Download detail CSV</button>
@@ -538,6 +540,22 @@ const SCN_TIP = {
   5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped."};
 const PH = {1:"Fill cut",2:"Strengthen",3:"Fill cut + Strengthen"};
 const phOf = l=> l.q1===l.qty ? 1 : l.q1===0 ? 2 : 3;      // a merged row can hold both phases
+// label of a (merged) row: which parts it holds - Fill cut (q1), Strengthen (rest), Exhaust (q3)
+const phLbl = l=> [l.q1>0?PH[1]:null, l.qty-l.q1-(l.q3||0)>0?PH[2]:null, l.q3>0?"Exhaust":null].filter(Boolean).join(" + ");
+// strengthen target: X x the ideal set, rounded UP to whole units, split over the sizes by the set ratio
+function depthTarget(SET, X){
+  const tot = sum(SET), want = Math.ceil(X*tot - 1e-9), raw = SET.map(v=>v*X), t = raw.map(Math.floor);
+  let rest = want - sum(t);
+  SET.map((v,i)=>[raw[i]-t[i], v, i]).filter(x=>x[1]>0).sort((a,b)=> b[0]-a[0] || b[1]-a[1] || a[2]-b[2])
+    .forEach(([,,i])=>{ if(rest>0){ t[i]++; rest--; } });
+  return {size:t, total:want};
+}
+const EXH = {off:"Off", push:"Push leftovers out", aon:"All-or-nothing"};
+const exhTip = ()=> "Selected: "+EXH_TIP[S.exhaust]+"  |  Options: "+Object.keys(EXH).filter(k=>k!==S.exhaust).map(k=>EXH_TIP[k]).join("  ");
+const EXH_TIP = {
+  off:"Off: units no receiver can take stay with the donor (normal behaviour).",
+  push:"Push leftovers out: after Fill cut and Strengthen, the donor's remaining set-size units of the style go round-robin to its same ranked receivers (depth cap and fill limits ignored; exclude list, store-pair rules and Max caps still apply) until none are left. A donor with no receiver keeps its stock.",
+  aon:"All-or-nothing: a donor's style is planned only if every set-size unit can be placed within all the rules. Otherwise all its lines for that style are dropped and the plan is re-run so other donors can use those receivers."};
 const ST = D.stores.map(s=>({bc:s[0],name:s[1],city:s[2],cityN:s[3],clu:s[4],zone:s[5],pin:s[6],fill:s[7]??-1,type:s[8]||"UNKNOWN",state:s[9]||"UNKNOWN"}));
 // ---------- store ownership types ----------
 // CO = company operated (company bills the end customer): COCO, FOCO, FICO. FO = franchise operated: COFO, FOFO.
@@ -594,7 +612,8 @@ const mkState = page=>({
   win:30, win2:90, inwDays:60,                              // no-sale windows (S1/S3/S4, S2) + inward age
   f:{whCut:"any", cluCut:"any", ecoCut:"any", dnrCut:"any", rcvCut:"any", rcvFull:"any", nrc:"any", dnrDisp:"any"},
   rcvStrRule:true, rcvNeedSales:true, s3Full:false,
-  alloc:{n:3, repeat:true, strengthen:true, fillMax:115, catMax:100},
+  alloc:{n:3, strengthen:true, fillMax:115, catMax:100, depth:2},   // depth = strengthen cap, x ideal set
+  exhaust:"off",                                            // off | push | aon
   useExcl:true,                                             // respect EXCLUDE_LIST for receivers
   ptypes:new Set([...PAIRS,"UNKNOWN"]),                     // allowed store-type pairs (all by default)
   caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, laneMax:{on:false,v:200}, laneRows:{on:false,v:2}, styleMin:{on:false,v:3},
@@ -636,7 +655,7 @@ function run(){
   const N = CU ? Infinity : A.n;                  // receivers per donor
   const dnrStOk = st=> CU ? cs.dnr.has(st.bc) : geoOk(st,"dnr");
   const rcvStOk = st=> CU ? cs.rcv.has(st.bc) : geoOk(st,"rcv");
-  const empty = ()=> Object.assign([], {stats:{fun:{}, cutBefore:0, pools:0, poolsSmall:0, passes:0, blocked:0, typeBlocked:0, exclRcv:0, p2Store:new Set(), p2Cat:new Set()}});
+  const empty = ()=> Object.assign([], {stats:{fun:{}, cutBefore:0, pools:0, poolsSmall:0, passes:0, blocked:0, typeBlocked:0, exclRcv:0, p2Store:new Set(), p2Cat:new Set(), exhOk:0, exhLeft:0, pushed:0, aonDropped:0}});
   if(CU && !csReady()) return empty();
 
   // 1) pool rows by (group, sku)
@@ -661,7 +680,8 @@ function run(){
   // 2) one full planning pass. blk = store pairs / pair-styles / pair-lines blocked by min rules of earlier passes.
   //    Max caps are enforced while giving, so units over a cap flow on to the next ranked receiver.
   const plan = blk=>{
-    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0, exclRcv:0, p2Store:new Set(), p2Cat:new Set()};
+    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0, exclRcv:0, p2Store:new Set(), p2Cat:new Set(), exhOk:0, exhLeft:0, pushed:0};
+    const leftKeys = [];          // donor|style that still hold set-size units after allocation
     const fi = k=> stats.fun[k]=(stats.fun[k]||0)+1;
     const lines = [];
     const live = new Map();     // live receiver stock per (store,sku): later donors see earlier fills
@@ -721,6 +741,7 @@ function run(){
           }
         }
       }
+      for(let x=jobs.length-1; x>=0; x--) if(blk.dnr.has(jobs[x].d.st+"|"+p.sk)) jobs.splice(x,1);   // all-or-nothing drops
       if(!jobs.length) continue;
       jobs.sort((a,b)=> a.scn-b.scn || b.d.shelf-a.d.shelf);
 
@@ -751,8 +772,10 @@ function run(){
         const cand = rank(j, j.pool.filter(r=> other(j,r) && isCutU(liveU(r),plus)), true).slice(0, N);
         for(const rc of cand){ const cur=liveU(rc); for(let i=0;i<10;i++) if(SET[i]) give(j,rc,i, Math.max(0,SET[i]-cur[i]), 1); }
       }
-      // Phase 2 - strengthen: +1 set per receiver per round, R1..RN, back to R1 until the donor runs out
-      if(A.strengthen) for(const j of jobs){
+      // Phase 2 - strengthen: +1 set per receiver per round, R1..RN, back to R1, until each receiver reaches
+      //           the depth target (X x ideal set, rounded up) or the donor runs out. X <= 1 = no strengthening.
+      const DT = depthTarget(SET, A.depth);
+      if(A.strengthen && A.depth > 1) for(const j of jobs){
         if(!sum(j.left)) continue;
         const ok = r=>{ if(!other(j,r) || isCutU(liveU(r),plus)) return false;
           if(forced) return true;                                          // custom forced SKUs skip the phase-2 gates
@@ -765,25 +788,39 @@ function run(){
         const fresh = rank(j, j.pool.filter(r=> ok(r) && !j.used.includes(r)), false).slice(0, Math.max(0, N - j.used.length));
         const list = [...keep, ...fresh]; if(!list.length) continue;
         const lvl = list.map(r=>{ const cur=liveU(r); let m=Infinity; for(let i=0;i<10;i++) if(SET[i]) m=Math.min(m, Math.floor(cur[i]/SET[i])); return m; });
-        const rounds = A.repeat ? 500 : 1;
-        for(let t=1; t<=rounds; t++){
+        const setUnits = cur=> cur.reduce((a,v,i)=> a+(SET[i]?v:0), 0);
+        for(let t=1; t<=200; t++){
           let moved = 0;
           list.forEach((rc,ri)=>{ const cur=liveU(rc);
-            for(let i=0;i<10;i++) if(SET[i]) moved += give(j,rc,i, Math.max(0,(lvl[ri]+t)*SET[i]-cur[i]), 2); });
-          if(!moved || !j.left.some((v,i)=> v>0 && SET[i])) break;     // nothing fits any more (caps) or donor empty
+            for(let i=0;i<10;i++) if(SET[i]){
+              const room2 = DT.total - setUnits(cur); if(room2<=0) break;           // receiver reached its depth
+              moved += give(j,rc,i, Math.min(room2, Math.max(0, Math.min(DT.size[i], (lvl[ri]+t)*SET[i]) - cur[i])), 2); } });
+          if(!moved && t > Math.ceil(A.depth)+1) break;                           // everyone at depth / caps reached
+          if(!j.left.some((v,i)=> v>0 && SET[i])) break;                          // donor empty
         }
       }
+      // Exhaust - push leftovers out: remaining set-size units go unit by unit, round-robin, to the donor's ranked receivers
+      if(S.exhaust==="push") for(const j of jobs){
+        const rcv = j.used.filter(r=> !blk.lane.has(j.d.st+"|"+r.st) && !blk.style.has(j.d.st+"|"+r.st+"|"+p.sk));
+        if(!rcv.length) continue;
+        for(let i=0;i<10;i++) if(SET[i]){
+          let idle = 0, ri = 0;
+          while(j.left[i]>0 && idle < rcv.length){ const q = give(j, rcv[ri % rcv.length], i, 1, 3); stats.pushed += q; idle = q ? 0 : idle+1; ri++; }
+        }
+      }
+      for(const j of jobs) if(j.used.length){ const left = j.left.some((v,i)=> v>0 && SET[i]);
+        if(left){ stats.exhLeft++; leftKeys.push(j.d.st+"|"+p.sk); } else stats.exhOk++; }
     }
     // merge duplicate (donor, receiver, sku, size) lines: one upload row, q1 keeps the Fill-cut part
     const mg = new Map();
-    for(const l of lines){ const k=[l.d.st,l.r.st,l.sk,l.i].join("|"); const m=mg.get(k), q1=l.ph===1?l.qty:0;
-      if(m){ m.qty+=l.qty; m.q1+=q1; m.ph=Math.min(m.ph,l.ph);} else mg.set(k,{...l,q1}); }
-    const out = [...mg.values()]; out.stats = stats; return out;
+    for(const l of lines){ const k=[l.d.st,l.r.st,l.sk,l.i].join("|"); const m=mg.get(k), q1=l.ph===1?l.qty:0, q3=l.ph===3?l.qty:0;
+      if(m){ m.qty+=l.qty; m.q1+=q1; m.q3+=q3; m.ph=Math.min(m.ph,l.ph);} else mg.set(k,{...l,q1,q3,ph:Math.min(l.ph,2)}); }
+    const out = [...mg.values()]; out.stats = stats; out.leftKeys = leftKeys; return out;
   };
 
   // 3) min rules: block what fails and re-plan, so freed stock goes to the next receivers
   const fails = out=>{
-    const f = {lane:[], style:[], line:[]};
+    const f = {lane:[], style:[], line:[], dnr: S.exhaust==="aon" ? (out.leftKeys||[]) : []};
     const tot = keyf=>{ const t=new Map(); out.forEach(l=>{ const k=keyf(l); t.set(k,(t.get(k)||0)+l.qty); }); return t; };
     if(C.lineMin.on) out.forEach(l=>{ if(l.qty < C.lineMin.v) f.line.push(l.d.st+"|"+l.r.st+"|"+l.sk+"|"+l.i); });
     if(C.styleMin.on) tot(l=>l.d.st+"|"+l.r.st+"|"+l.sk).forEach((q,k)=>{ if(q < C.styleMin.v) f.style.push(k); });
@@ -794,19 +831,22 @@ function run(){
       tot(l=>l.d.st+"|"+l.r.st).forEach((q,k)=>{ const r=k.split("|")[1]; (by.get(r)||by.set(r,[]).get(r)).push([k,q]); });
       by.forEach(arr=> arr.sort((x,y)=>y[1]-x[1]).slice(C.maxDnr.v).forEach(x=> f.lane.push(x[0]))); }
     return f; };
-  const blk = {lane:new Set(), style:new Set(), line:new Set()};
+  const blk = {lane:new Set(), style:new Set(), line:new Set(), dnr:new Set()};
+  const nBlk = ()=> blk.lane.size+blk.style.size+blk.line.size+blk.dnr.size;
   let out = plan(blk), pass = 1;
   for(; pass < 12; pass++){
-    const f = fails(out), n0 = blk.lane.size+blk.style.size+blk.line.size;
-    f.lane.forEach(k=>blk.lane.add(k)); f.style.forEach(k=>blk.style.add(k)); f.line.forEach(k=>blk.line.add(k));
-    if(blk.lane.size+blk.style.size+blk.line.size === n0) break;   // nothing new failed -> plan is final
+    const f = fails(out), n0 = nBlk();
+    f.lane.forEach(k=>blk.lane.add(k)); f.style.forEach(k=>blk.style.add(k)); f.line.forEach(k=>blk.line.add(k)); f.dnr.forEach(k=>blk.dnr.add(k));
+    if(nBlk() === n0) break;                                         // nothing new failed -> plan is final
     out = plan(blk);
   }
   { const f = fails(out);                                           // safety net if the loop hit its limit
-    const L=new Set(f.lane), Y=new Set(f.style), I=new Set(f.line);
-    if(L.size||Y.size||I.size){ const st=out.stats; out = out.filter(l=>{ const k=l.d.st+"|"+l.r.st;
-      return !L.has(k) && !Y.has(k+"|"+l.sk) && !I.has(k+"|"+l.sk+"|"+l.i); }); out.stats=st; } }
+    const L=new Set(f.lane), Y=new Set(f.style), I=new Set(f.line), X=new Set(f.dnr);
+    if(L.size||Y.size||I.size||X.size){ const st=out.stats; out = out.filter(l=>{ const k=l.d.st+"|"+l.r.st;
+      return !L.has(k) && !Y.has(k+"|"+l.sk) && !I.has(k+"|"+l.sk+"|"+l.i) && !X.has(l.d.st+"|"+l.sk); }); out.stats=st;
+      if(X.size){ st.exhLeft -= X.size; st.aonExtra = X.size; } } }
   const stats = out.stats; stats.passes = pass; stats.blocked = blk.lane.size+blk.style.size+blk.line.size;
+  stats.aonDropped = blk.dnr.size + (stats.aonExtra||0);
 
   // ---------- does the receiver end up full size? ----------
   const post = new Map();
@@ -834,7 +874,7 @@ document.addEventListener("mousemove", e=>{ const b=$("#tip"); if(b.style.displa
   b.style.left=x+"px"; b.style.top=y+"px"; });
 
 // result filters (subset output, no re-run). "full" is the same setting as Receiver rules -> Receiver becomes full size
-const RF = [ ["scn","Scenario", l=>"S"+l.scn+" "+SCN[l.scn]], ["ph","Phase", l=>PH[phOf(l)]], ["cat","Category", l=>D.cats[SK[l.sk].cat]],
+const RF = [ ["scn","Scenario", l=>"S"+l.scn+" "+SCN[l.scn]], ["ph","Phase", phLbl], ["cat","Category", l=>D.cats[SK[l.sk].cat]],
   ["grp","Group", l=>l.g], ["dnr","Donor store", l=>nm(ST[l.d.st])], ["rcv","Receiver store", l=>nm(ST[l.r.st])],
   ["size","Size", l=>sizeLblI(SK[l.sk],l.i)], ["rank","Receiver rank", l=>"R"+l.rank],
   ["lvl","Transfer level", l=>LEVEL[xferLevel(ST[l.d.st].type,ST[l.r.st].type)]] ];
@@ -933,7 +973,9 @@ function buildControls(){
   const dnrCard = card("dnr","Donor rules",`
     ${triRow("dnrCut","Donor is cut","Yes = only broken-set donors; No = only full-set donors.")}
     ${triRow("nrc","Donor is NRC","NRC = broken set the warehouse can't refill.")}
-    ${triRow("dnrDisp","SKU is currently on display","Yes = donor has the style on display (any size in FRONT_OFFICE, LOCATION_WISE_INV_NEW); No = not on display (back of house only). Live snapshot, not historical.")}`, false);
+    ${triRow("dnrDisp","SKU is currently on display","Yes = donor has the style on display (any size in FRONT_OFFICE, LOCATION_WISE_INV_NEW); No = not on display (back of house only). Live snapshot, not historical.")}
+    <div class="row" ${tipA(exhTip())}><span>Exhaust donor style<span class="i">ⓘ</span></span><select id="exhaust">
+      ${Object.entries(EXH).map(([v,l])=>`<option value="${v}" title="${esc(EXH_TIP[v])}" ${S.exhaust===v?"selected":""}>${l}</option>`).join("")}</select></div>`, false);
   const rcvCard = card("rcv","Receiver rules",`
     ${triRow("rcvCut","Receiver is cut","Yes = only send to broken-set stores; No = only to full-set stores.")}
     ${triRow("rcvFull","Receiver becomes full size","Keep only lines where the receiver ends with a full size set (Yes) or still broken (No). Same as the result filter above the table.")}
@@ -947,7 +989,7 @@ function buildControls(){
     <label class="ck" ${tipA("After broken sets are made full, leftover units strengthen full sets: only stores that sold the SKU and whose fill rate is below the limit.")}><input type="checkbox" id="strengthen" ${A.strengthen?"checked":""}> Phase 2: strengthen full sets<span class="i">ⓘ</span></label>
     <div class="row" ${tipA("Fill rate = store apparel inventory / base stock (GS_SHEET3). Stores at or above this are not strengthened. Unknown base stock = allowed.")}><span>&nbsp;&nbsp;only if store fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="fillMax" value="${A.fillMax}"></div>
     <div class="row" ${tipA("Category fill = store stock of the style's category / (base stock × category mix, GS_SHEET3). 100% = the planned share of that category is met. A full set is strengthened only while its category is below this. Categories without a mix = allowed. Use a high number (e.g. 999) to switch off.")}><span>&nbsp;&nbsp;only if category fill rate below (%)<span class="i">ⓘ</span></span><input type="number" min="0" id="catMax" value="${A.catMax}"></div>
-    <label class="ck" ${tipA("On: keep giving +1 set per receiver per round (R1 to RN, then back to R1) until the donor runs out. Off: only one round.")}><input type="checkbox" id="repeat" ${A.repeat?"checked":""}> &nbsp;&nbsp;Repeat rounds until donor stock is used up<span class="i">ⓘ</span></label>`);
+    <div class="row" ${tipA("Strengthen cap. Ideal set = 12 units (XS 1, S 2, M 3, L 3, XL 2, XXL 1; plus styles 1 each of 3XL–6XL). Each full-set store is topped up to X × the ideal set, rounded up to whole units: 2 = two full sets (24 units), 1.2 = 14.4 → 15 units. Only the units still missing are sent, +1 set per round R1 → RN, then back to R1. 1 or less = no strengthening.")}><span>&nbsp;&nbsp;max depth in full-set stores (× ideal set)<span class="i">ⓘ</span></span><input type="number" min="0" step="0.1" id="depth" value="${A.depth}"></div>`);
   const capCard = card("caps","Constraints (apply only when ticked)",`
     ${capRow("maxDnr","Max donors per receiver","Keeps a receiver's N biggest donors; others are re-planned.")}
     ${capRow("styleMin","Min units per style per store pair","A style move between two stores below N units is blocked; stock is re-planned.")}
@@ -1031,7 +1073,8 @@ function wire(){
   on("s3Full","onchange",e=>{S.s3Full=e.target.checked; recompute();});
   on("useExcl","onchange",e=>{S.useExcl=e.target.checked; recompute();});
   on("strengthen","onchange",e=>{S.alloc.strengthen=e.target.checked; recompute();});
-  on("repeat","onchange",e=>{S.alloc.repeat=e.target.checked; recompute();});
+  on("depth","onchange",e=>{ S.alloc.depth=Math.max(0, parseFloat(e.target.value)||0); recompute(); });
+  on("exhaust","onchange",e=>{ S.exhaust=e.target.value; e.target.closest("[data-tip]").dataset.tip=exhTip(); recompute(); });
   c.querySelectorAll("[data-cap]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.cap].on=x.checked; recompute();});
   c.querySelectorAll("[data-capv]").forEach(x=>x.onchange=()=>{S.caps[x.dataset.capv].v=+x.value||0; if(S.caps[x.dataset.capv].on) recompute();});
   on("sizeType","onchange",e=>{S.sizeType=e.target.value; recompute();});
@@ -1087,13 +1130,13 @@ const COLS = [["scn","Scn"],["ph","Phase"],["dbc","Donor BC"],["dst","Donor stor
   ["dty","Donor type"],["rty","Rcv type"],["lvl","Transfer level"],["ss","Same state?"],["dstate","Donor state"],["rstate","Rcv state"],["doc","Document / treatment"]];
 const szStr = (u,sk)=> u.map((v,i)=>v>0?sizeLblI(sk,i)+":"+v:null).filter(Boolean).join(" ");
 function lineRow(l){ const sk=SK[l.sk], d=ST[l.d.st], r=ST[l.r.st];
-  return {scn:l.scn,ph:PH[phOf(l)],g:l.g,dbc:d.bc,dst:d.name,rbc:r.bc,rst:r.name,code:sizeCode(sk,l.i),cat:D.cats[sk.cat],qty:l.qty,rank:l.rank,
+  return {scn:l.scn,ph:phLbl(l),g:l.g,dbc:d.bc,dst:d.name,rbc:r.bc,rst:r.name,code:sizeCode(sk,l.i),cat:D.cats[sk.cat],qty:l.qty,rank:l.rank,
           dsz:szStr(l.d.p,sk),rsz:szStr(l.r.u,sk),full:l.full?"Yes":"No",ddisp:l.d.disp?"Yes":"No",
           dty:d.type,rty:r.type,lvl:LEVEL[xferLevel(d.type,r.type)],ss:ssLbl(d,r),dstate:d.state,rstate:r.state,doc:xferDoc(d,r)}; }
 function sortRows(rows){ const {col,dir}=S.sort; return rows.sort((a,b)=> (a[col]>b[col]?1:a[col]<b[col]?-1:0)*dir); }
 function table(cols,rows,limit){
   const shown = rows.slice(0,limit||rows.length);
-  const cell=(k,v)=> k==="scn"?`<span class="tag s${v}">S${v}</span>`: k==="ph"?`<span class="tag ${v===PH[2]?"p2":"p1"}">${esc(v)}</span>`: esc(v);
+  const cell=(k,v)=> k==="scn"?`<span class="tag s${v}">S${v}</span>`: k==="ph"?`<span class="tag ${v===PH[2]?"p2":v==="Exhaust"?"p3":"p1"}">${esc(v)}</span>`: esc(v);
   return `<div class="tbl"><table><thead><tr>${cols.map(([k,l,n])=>`<th data-col="${k}" class="${n?"n":""}">${l}${S.sort.col===k?(S.sort.dir<0?" &darr;":" &uarr;"):""}</th>`).join("")}</tr></thead>
   <tbody>${shown.map(r=>`<tr>${cols.map(([k,,n])=>`<td class="${n?"n":""}">${cell(k,r[k])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
   <div class="foot">${fmt(rows.length)} rows${rows.length>shown.length?` (showing first ${fmt(shown.length)} &mdash; downloads include all)`:""} &middot; computed in ${OUT.ms??0} ms</div>`;
@@ -1167,8 +1210,11 @@ function logicHTML(){
   <ol><li>Most missing sizes this donor can fill</li><li>Highest size ROS for those sizes (size sales in the last 30 days ÷ 30)</li><li>Nearest store (pincode gap)</li></ol><p>Tie-breaker: the receiver's style STR, then its last-30-day sales of the style. ${CU?"All picked receivers are used.":`Each donor uses its top <b>${A.n}</b> receiver(s).`}</p>
   <h4>6. How units are split</h4><ol>
     <li><b>Phase 1 – Fill cut:</b> each broken-set receiver, in rank order, gets only the sizes it is missing, up to 1 set (XS 1 : S 2 : M 3 : L 3 : XL 2 : XXL 1; plus sizes 1 each of 3XL–6XL).</li>
-    <li>${A.strengthen?`<b>Phase 2 – Strengthen:</b> leftover units go to full-set receivers ${forced?"(no extra rule for forced SKUs)":`that sold the SKU in the last 30 days, whose store fill rate is below <b>${A.fillMax}%</b> and whose fill of that style's category is below <b>${A.catMax}%</b>`}: +1 set each, R1 → R${CU?"N":A.n}, ${A.repeat?"then back to R1, round after round until the donor runs out":"one round only"}.`:"<b>Phase 2 is off:</b> units left after Phase 1 stay with the donor."}</li>
-    <li>Anything that no eligible receiver can take stays with the donor.</li></ol>
+    <li>${A.strengthen && A.depth>1 ? `<b>Phase 2 – Strengthen:</b> leftover units go to full-set receivers ${forced?"(no extra rule for forced SKUs)":`that sold the SKU in the last 30 days, whose store fill rate is below <b>${A.fillMax}%</b> and whose fill of that style's category is below <b>${A.catMax}%</b>`}. Each is topped up to <b>${A.depth}× the ideal set</b> (${depthTarget(SET1,A.depth).total} units for a regular style, ${depthTarget(SETP,A.depth).total} for a plus style), +1 set per round, R1 → R${CU?"N":A.n}, then back to R1, until every receiver reaches that depth or the donor runs out.`
+       : A.strengthen ? `<b>Phase 2 – Strengthen does nothing</b> because the max depth is ${A.depth}× (1× or less = full-set stores keep the stock they have).` : "<b>Phase 2 is off:</b> units left after Phase 1 stay with the donor."}</li>
+    <li>${S.exhaust==="push" ? "<b>Exhaust – push leftovers out:</b> any set-size units still with the donor go one by one, round-robin, to the same ranked receivers (depth cap and fill limits ignored) until none are left. A donor with no receiver keeps its stock."
+       : S.exhaust==="aon" ? "<b>Exhaust – all-or-nothing:</b> a donor's style is kept only if every set-size unit found a receiver; otherwise all its lines for that style are dropped and the plan is re-run."
+       : "Anything that no eligible receiver can take stays with the donor (exhaust is off)."}</li></ol>
   <h4>7. Limits</h4>${li(caps.map(c=>c[0].toUpperCase()+c.slice(1)+"."))}
   ${caps.length?`<p class="note">Max limits are applied while allocating, so extra units go to the next ranked receiver. Min limits block the failing pair / style / line and the whole plan is re-run (${OUT_ALL.stats?.passes||1} pass(es), ${fmt(OUT_ALL.stats?.blocked||0)} blocked), so freed stock is re-allocated instead of just being dropped.</p>`:""}
   <h4>8. Store-type transfers</h4>${li([S.ptypes.size===PAIRS.length+1?"All store-type pairs are allowed.":"Allowed: "+PAIRS.filter(k=>S.ptypes.has(k)).map(k=>k.replace("-"," ↔ ")).join(", ")+(S.ptypes.has("UNKNOWN")?", unknown-type stores":"")+". Blocked pairs are skipped while allocating."])}
@@ -1200,9 +1246,10 @@ function analysisHTML(){
     return [`<span class="tag s${n}">S${n}</span> ${SCN[n]}`, fmt(F[n+"_cond"]??F[n+"_ok"]??0), fmt(F[n+"_flt"]??F[n+"_ok"]??0), fmt(F[n+"_shelf"]??F[n+"_ok"]??0),
       fmt(F[n+"_inw"]??F[n+"_ok"]??0), n===4||n===5?"n/a":fmt(F[n+"_ok"]??0), fmt(new Set(o.map(l=>l.d.st+"#"+l.sk)).size),
       fmt(new Set(o.map(l=>l.d.st)).size), fmt(new Set(o.map(l=>l.r.st)).size), fmt(sum(o.map(l=>l.qty)))]; });
-  const rk=new Map(); OUT_ALL.forEach(l=>{ const k=l.r.st+"#"+l.sk; const a=rk.get(k)||{cut:l.wasCut,full:false,ph2:false}; a.full=a.full||l.full; a.ph2=a.ph2||l.qty>l.q1; rk.set(k,a); });
+  const rk=new Map(); OUT_ALL.forEach(l=>{ const k=l.r.st+"#"+l.sk; const a=rk.get(k)||{cut:l.wasCut,full:false,ph2:false}; a.full=a.full||l.full; a.ph2=a.ph2||l.qty-l.q1-(l.q3||0)>0; rk.set(k,a); });
   const vals=[...rk.values()], cutRcv=vals.filter(a=>a.cut), nowFull=cutRcv.filter(a=>a.full).length;
-  const ph=[1,2].map(p=>{ const q=l=> p===1 ? l.q1 : l.qty-l.q1, o=OUT_ALL.filter(l=>q(l)>0); return [`<span class="tag p${p}">${PH[p]}</span>`, fmt(new Set(o.map(l=>l.r.st+"#"+l.sk)).size), fmt(sum(o.map(q)))]; });
+  const ph=[1,2,3].map(p=>{ const q=l=> p===1 ? l.q1 : p===3 ? (l.q3||0) : l.qty-l.q1-(l.q3||0), o=OUT_ALL.filter(l=>q(l)>0);
+    return [`<span class="tag p${p}">${p===3?"Exhaust":PH[p]}</span>`, fmt(new Set(o.map(l=>l.r.st+"#"+l.sk)).size), fmt(sum(o.map(q)))]; });
   // geography for the current IST type
   const gm=new Map(); ST.forEach(s=>{ const g = CU ? "CUSTOM" : groupKey(s); const a=gm.get(g)||{n:0,z:new Set(),single:false}; a.n++; a.z.add(s.zone); if(S.type==="city"&&s.cityN<2) a.single=true; gm.set(g,a); });
   const geo=[...gm.entries()].sort((a,b)=>b[1].n-a[1].n).map(([g,a])=>[esc(g), [...a.z].join(", "), a.n,
@@ -1218,6 +1265,8 @@ function analysisHTML(){
      ["Receiver store-SKUs skipped: on EXCLUDE_LIST",S.useExcl?fmt(st.exclRcv||0):"off"],
      ["Phase 2 receivers skipped: store fill ≥ "+S.alloc.fillMax+"%",fmt(st.p2Store?.size||0)],
      ["Phase 2 receivers skipped: category fill ≥ "+S.alloc.catMax+"%",fmt(st.p2Cat?.size||0)],
+     ["Donor styles fully moved out (set sizes)",fmt(st.exhOk||0)],["Donor styles still holding stock",fmt(Math.max(0,st.exhLeft||0))],
+     ["Units pushed out (exhaust)",S.exhaust==="push"?fmt(st.pushed||0):"off"],["Donor styles dropped (all-or-nothing)",S.exhaust==="aon"?fmt(st.aonDropped||0):"off"],
      ["Style groups considered / skipped (fewer than 2 stores)",fmt(st.pools||0)+" / "+fmt(st.poolsSmall||0)]])}
   ${stbl(["Phase","Receiver store-SKUs","Units"],ph)}
   <h4>Category fill by category (all stores)</h4>
@@ -1258,6 +1307,7 @@ function analysisHTML(){
     ["ROS","FINAL_ROS from OFFLINE_MASTER (rate of sale)."],
     ["Fill rate","Store apparel inventory ÷ BASE_STOCK (GS_SHEET3) × 100."],
     ["Category fill","Store stock of the category ÷ (BASE_STOCK × CATEGORY_MIX) × 100 (GS_SHEET3). 100% = planned category share met; no mix = allowed."],
+    ["Strengthen depth","Target in a full-set store = ⌈X × ideal set⌉ units (ideal = 12 regular, 4 plus), split by the 1:2:3:3:2:1 ratio. 2× = 24, 1.2× = 15. X ≤ 1 = no strengthening."],
     ["Exclude list","SNITCH_DB.MAPLEMONK.EXCLUDE_LIST (Branch code × SKU GROUP): listed styles are never sent to that store."],
     ["Distance","|pincode difference| between the two stores (unknown pincode = neutral)."],
     ["1 set","XS 1, S 2, M 3, L 3, XL 2, XXL 1 (12 units). Plus: 1 each of 3XL–6XL."],
@@ -1286,6 +1336,21 @@ $("#built").textContent = "Data as of " + D.built + " · " + fmt(R.length) + " s
 buildControls(); recompute(true);
 </script></body></html>"""
 
+# ---- branding: favicon + Snitch logo from assets/ next to this script (embedded, so the Worker needs no change)
+def _asset(stem, exts):
+    base = os.path.join(os.path.dirname(os.path.abspath(globals().get("__file__", "ist_engine.py"))), "assets")
+    mime = {".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".jpg": "image/jpeg", ".webp": "image/webp"}
+    for e in exts:
+        p = os.path.join(base, stem + e)
+        if os.path.exists(p):
+            with open(p, "rb") as fh:
+                return "data:%s;base64,%s" % (mime[e], base64.b64encode(fh.read()).decode())
+    return None
+_fav, _logo = _asset("favicon", [".png", ".ico", ".svg"]), _asset("snitch-logo", [".png", ".svg", ".webp", ".jpg"])
+print("  branding: favicon %s | logo %s" % ("embedded" if _fav else "missing (assets/favicon.png)",
+                                            "embedded" if _logo else "missing (assets/snitch-logo.png) -> text wordmark"))
+HTML = (HTML.replace("__FAVICON__", '<link rel="icon" href="%s">' % _fav if _fav else "")
+            .replace("__LOGO__", '<img src="%s" alt="Snitch">' % _logo if _logo else '<span class="wm">SNITCH</span>'))
 html_out = HTML.replace("__DATA__", data_json.replace("</", "<\\/"))
 with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
     f.write(html_out)
