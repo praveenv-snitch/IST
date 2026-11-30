@@ -14,7 +14,7 @@ on:
         default: false
   push:
     branches: [main]
-    paths: ["ist_engine.py", "requirements.txt", "worker/**", ".github/workflows/refresh.yml"]
+    paths: ["ist_engine.py", "requirements.txt", "assets/**", "worker/**", ".github/workflows/refresh.yml"]
 
 concurrency:
   group: ist-refresh
