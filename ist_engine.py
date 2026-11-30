@@ -13,7 +13,7 @@
 #   Output    : size-level SKU code + qty per donor -> receiver, downloadable.
 # =============================================================================
 # pip install -r requirements.txt   (Colab: !pip install -q pandas pytz requests cryptography "snowflake-connector-python[pandas]")
-import json, os, base64
+import json, os, base64, io
 from datetime import datetime
 
 # Google Colab: pull creds from Colab Secrets (key icon in the left bar) into env vars
@@ -441,67 +441,96 @@ HTML = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Snitch IST Engine</title>__FAVICON__
 <style>
-:root{--bg:#f5f6f8;--card:#fff;--ink:#1d2433;--mute:#6b7385;--line:#e3e6ec;--acc:#111827;--chip:#eef1f6;--pri:#2563eb}
-*{box-sizing:border-box}body{margin:0;font:13px/1.4 -apple-system,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink)}
-header{display:flex;align-items:center;gap:16px;padding:12px 20px;background:var(--acc);color:#fff;position:sticky;top:0;z-index:5}
-header h1{font-size:16px;margin:0}header .sub{color:#aab;font-size:12px}header .sp{flex:1}
-.btn{border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 12px;border-radius:8px;cursor:pointer;font-weight:600}
-.btn.pri{background:var(--pri);color:#fff;border-color:var(--pri)}.btn:hover{filter:brightness(.96)}.btn.full{width:100%}
-.wrap{display:grid;grid-template-columns:340px 1fr;gap:14px;padding:14px 20px}
-aside{height:calc(100vh - 82px);overflow:auto;position:sticky;top:66px;display:flex;flex-direction:column;gap:10px;padding-right:2px}
-details.cd{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:0 12px}
-details.cd>summary{list-style:none;cursor:pointer;padding:10px 0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);font-weight:700;display:flex;justify-content:space-between}
+:root{--bg:#f3f5f9;--card:#fff;--ink:#141a26;--mute:#667085;--line:#e4e7ee;--line2:#eef0f5;--acc:#0b0f19;--chip:#eef1f7;--pri:#2f5bea;--pri2:#eaf0ff;--ok:#12805c;--wn:#b45309;
+  --r:12px;--r2:8px;--sh:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);--sh2:0 8px 24px rgba(16,24,40,.10);--h:30px}
+*{box-sizing:border-box}
+body{margin:0;font:13px/1.45 Inter,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}
+::-webkit-scrollbar{width:9px;height:9px}::-webkit-scrollbar-thumb{background:#cfd5e1;border-radius:9px;border:2px solid transparent;background-clip:padding-box}
+header{display:flex;align-items:center;gap:18px;padding:0 22px;height:58px;background:linear-gradient(90deg,#0b0f19,#161d2e);color:#fff;position:sticky;top:0;z-index:5;box-shadow:0 1px 0 rgba(255,255,255,.06),0 4px 14px rgba(0,0,0,.18)}
+header h1{font-size:16px;margin:0}header .sub{color:#98a2b3;font-size:12px}header .sp{flex:1}
+header h1.brand{display:flex;align-items:center;gap:12px;white-space:nowrap}
+header h1.brand img{height:22px;width:auto;display:block}
+header h1.brand .bar{display:block;width:1px;height:22px;background:rgba(255,255,255,.35);font-style:normal}
+header h1.brand .wm{font-weight:800;letter-spacing:.16em}
+header h1.brand span:last-child{font-weight:600;letter-spacing:.02em;font-size:15px}
+.btn{border:1px solid var(--line);background:#fff;color:var(--ink);height:var(--h);padding:0 13px;border-radius:var(--r2);cursor:pointer;font-weight:600;font-size:12px;box-shadow:var(--sh);transition:background .15s,border-color .15s,box-shadow .15s}
+.btn:hover{border-color:#cdd3df;background:#f8f9fc}
+.btn.pri{background:var(--pri);color:#fff;border-color:var(--pri)}.btn.pri:hover{background:#2449c9;border-color:#2449c9}
+.btn.full{width:100%;height:36px}
+header .btn{background:rgba(255,255,255,.08);color:#fff;border-color:rgba(255,255,255,.16);box-shadow:none}header .btn:hover{background:rgba(255,255,255,.16)}
+.wrap{display:grid;grid-template-columns:340px 1fr;gap:16px;padding:16px 22px}
+aside{height:calc(100vh - 90px);overflow:auto;position:sticky;top:74px;display:flex;flex-direction:column;gap:10px;padding-right:4px}
+details.cd{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:0 14px;box-shadow:var(--sh);position:relative}
+details.cd[open]{border-color:#dfe4ee}
+details.cd>summary{list-style:none;cursor:pointer;padding:12px 0;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#344054;font-weight:700;display:flex;align-items:center;gap:8px}
+details.cd>summary::before{content:"";width:6px;height:6px;border-radius:2px;background:var(--pri)}
 details.cd>summary::-webkit-details-marker{display:none}
-details.cd>summary::after{content:"▾";font-size:12px}details.cd:not([open])>summary::after{content:"▸"}
-details.cd>.bd{padding:0 0 12px}
+details.cd>summary::after{content:"▾";font-size:12px;margin-left:auto;color:var(--mute);transition:transform .15s}details.cd:not([open])>summary::after{transform:rotate(-90deg)}
+details.cd>.bd{padding:0 0 14px;border-top:1px solid var(--line2);padding-top:10px}
 .seg{display:flex;background:var(--chip);border-radius:9px;padding:3px;gap:3px}
-.seg button{flex:1;border:0;background:none;padding:7px 4px;border-radius:7px;cursor:pointer;font-weight:600;color:var(--mute);font-size:12px}
-.seg button.on{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.12)}
-header .seg{background:#1f2937;width:240px}header .seg button{color:#9ca3af}header .seg button.on{background:#fff;color:var(--ink)}
-label.ck{display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer}
-.row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0}
-.row select,.row input[type=number],input.full,textarea.full{border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px;background:#fff;font-family:inherit}
-.row input[type=number]{width:70px}
-input.full,textarea.full{width:100%;margin-top:4px}textarea.full{resize:vertical}
-.num{display:flex;align-items:center;gap:7px;padding:3px 0}.num span{flex:1}.num input[type=number]{width:64px;border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:12px}
-.ms{border:1px solid var(--line);border-radius:8px;max-height:130px;overflow:auto;padding:4px 6px;margin-top:4px}
-.ms label{display:flex;gap:6px;align-items:center;padding:1px 0;font-size:12px}.ms label.hid,.ms label.geoHid{display:none}
-.msh{display:flex;justify-content:space-between;align-items:center;margin-top:8px;font-weight:600}
-.msh a{font-size:11px;color:var(--pri);cursor:pointer;font-weight:400;margin-left:6px}
-.sub2{font-size:11px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em;margin:8px 0 2px;font-weight:700}
-.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--chip)}
-.s1{background:#fde7e9;color:#a50e0e}.s2{background:#fef3e0;color:#9a5300}.s3{background:#e6f4ea;color:#0d652d}.s4{background:#e8f0fe;color:#174ea6}.s5{background:#f3e8ff;color:#6b21a8}
-header h1.brand{display:flex;align-items:center;gap:10px}header h1.brand img{height:24px;width:auto;display:block}
-header h1.brand .wm{font-weight:800;letter-spacing:.14em}header h1.brand span:last-child{font-weight:600}
-.p1{background:#fff7ed;color:#9a3412}.p2{background:#ecfeff;color:#155e75}.p3{background:#f1f5f9;color:#334155}
-[data-tip]{cursor:help}[data-tip] .i{color:var(--mute);font-size:11px;margin-left:3px}
-#tip{position:fixed;z-index:50;max-width:320px;background:#111827;color:#f9fafb;padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.45;pointer-events:none;display:none;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+.seg button{flex:1;border:0;background:none;height:28px;padding:0 6px;border-radius:7px;cursor:pointer;font-weight:600;color:var(--mute);font-size:12px;transition:all .15s}
+.seg button:hover{color:var(--ink)}
+.seg button.on{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(16,24,40,.12)}
+header .seg{background:rgba(255,255,255,.08);width:240px}header .seg button{color:#98a2b3}header .seg button:hover{color:#fff}header .seg button.on{background:#fff;color:var(--ink)}
+label.ck{display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer}
+input[type=checkbox]{accent-color:var(--pri);width:15px;height:15px;margin:0;cursor:pointer}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:4px 0}
+.row select,.row input[type=number],input.full,textarea.full,.num input[type=number],.rf select,.tabs input{border:1px solid var(--line);border-radius:var(--r2);height:var(--h);padding:0 8px;font-size:12px;background:#fff;color:var(--ink);font-family:inherit;transition:border-color .15s,box-shadow .15s}
+textarea.full{height:auto;padding:6px 8px}
+.row select:focus,.row input:focus,input.full:focus,textarea.full:focus,.num input:focus,.rf select:focus,.tabs input:focus{outline:0;border-color:var(--pri);box-shadow:0 0 0 3px rgba(47,91,234,.15)}
+.row input[type=number]{width:72px}
+input.full,textarea.full{width:100%;margin-top:5px}textarea.full{resize:vertical}
+.num{display:flex;align-items:center;gap:8px;padding:4px 0}.num span{flex:1}.num input[type=number]{width:66px}
+.ms{border:1px solid var(--line);border-radius:var(--r2);max-height:140px;overflow:auto;padding:4px 8px;margin-top:5px;background:#fcfcfe}
+.ms label{display:flex;gap:7px;align-items:center;padding:2px 0;font-size:12px}.ms label:hover{color:var(--pri)}.ms label.hid,.ms label.geoHid{display:none}
+.msh{display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-weight:600}
+.msh a{font-size:11px;color:var(--pri);cursor:pointer;font-weight:600;margin-left:8px}.msh a:hover{text-decoration:underline}
+.sub2{font-size:10.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.07em;margin:12px 0 3px;font-weight:700}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);white-space:nowrap}
+.s1{background:#fdecee;color:#a3132b}.s2{background:#fff3e2;color:#9a4f00}.s3{background:#e5f6ee;color:#0b6b46}.s4{background:#e9efff;color:#1d3fae}.s5{background:#f3eaff;color:#6b21a8}
+.p1{background:#fff4ea;color:#9a3412}.p2{background:#e6f8fb;color:#145e73}.p3{background:#eef1f6;color:#334155}
+[data-tip]{cursor:help}[data-tip] .i{color:#98a2b3;font-size:11px;margin-left:4px}
+#tip{position:fixed;z-index:50;max-width:320px;background:#101828;color:#f9fafb;padding:9px 11px;border-radius:9px;font-size:12px;line-height:1.5;pointer-events:none;display:none;box-shadow:var(--sh2)}
 main{min-width:0}
-.kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
-.kpi .l{color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.05em}.kpi .v{font-size:20px;font-weight:700;margin-top:2px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;margin-top:12px}
-.tabs{display:flex;gap:4px;padding:8px 10px;border-bottom:1px solid var(--line);align-items:center}
-.tabs button{border:0;background:none;padding:7px 12px;border-radius:7px;cursor:pointer;font-weight:600;color:var(--mute)}
-.tabs button.on{background:var(--chip);color:var(--ink)}.tabs .sp{flex:1}
-.tabs input{border:1px solid var(--line);border-radius:7px;padding:6px 9px;width:230px}
-.tbl{overflow:auto;max-height:calc(100vh - 290px)}
-table{border-collapse:collapse;width:100%;font-size:12px}
-th,td{padding:6px 9px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
-th{position:sticky;top:0;background:#fafbfc;cursor:pointer;font-size:11px;text-transform:uppercase;color:var(--mute);letter-spacing:.03em}
-td.n,th.n{text-align:right}tr:hover td{background:#fafcff}
-.foot{padding:8px 12px;color:var(--mute);font-size:12px}
-.rf{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line);background:#fafbfc}
-.rf label{display:flex;flex-direction:column;font-size:10px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);gap:2px}
-.rf select{border:1px solid var(--line);border-radius:6px;padding:5px 6px;font-size:12px;max-width:200px;background:#fff;color:var(--ink)}
-.rf select.act{border-color:var(--pri);background:#eff6ff}.rf .clr{align-self:flex-end}
-.note{color:var(--mute);font-size:11px;margin-top:4px}.warn{color:#b45309;font-weight:600}
+.kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:12px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;box-shadow:var(--sh);position:relative;overflow:hidden}
+.kpi::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--pri)}
+.kpi:nth-child(2)::before{background:#12805c}.kpi:nth-child(3)::before{background:#d97706}.kpi:nth-child(4)::before{background:#7c3aed}.kpi:nth-child(5)::before{background:#0891b2}.kpi:nth-child(6)::before{background:#e11d48}
+.kpi .l{color:var(--mute);font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;font-weight:600}.kpi .v{font-size:22px;font-weight:700;margin-top:4px;letter-spacing:-.01em;font-variant-numeric:tabular-nums}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);margin-top:14px;box-shadow:var(--sh);overflow:hidden}
+.tabs{display:flex;gap:4px;padding:8px 12px;border-bottom:1px solid var(--line);align-items:center;background:#fff}
+.tabs button{border:0;background:none;height:30px;padding:0 13px;border-radius:var(--r2);cursor:pointer;font-weight:600;color:var(--mute);font-size:12.5px;transition:all .15s}
+.tabs button:hover{color:var(--ink);background:#f6f7fa}
+.tabs button.on{background:var(--pri2);color:var(--pri)}.tabs .sp{flex:1}
+.tabs input{width:240px}
+.tbl{overflow:auto;max-height:calc(100vh - 300px)}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}
+th,td{padding:7px 10px;border-bottom:1px solid var(--line2);text-align:left;white-space:nowrap}
+th{position:sticky;top:0;z-index:1;background:#f8f9fc;cursor:pointer;font-size:10.5px;text-transform:uppercase;color:var(--mute);letter-spacing:.05em;font-weight:700;border-bottom:1px solid var(--line)}
+th:hover{color:var(--ink)}
+tbody tr:nth-child(even) td{background:#fcfcfe}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}tr:hover td{background:#f3f6ff}
+.foot{padding:9px 14px;color:var(--mute);font-size:12px;border-top:1px solid var(--line2);background:#fcfcfe}
+.rf{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;padding:10px 14px;border-bottom:1px solid var(--line);background:#f9fafc}
+.rf label{display:flex;flex-direction:column;font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);gap:3px;font-weight:600}
+.rf select{max-width:200px}
+.rf select.act{border-color:var(--pri);background:var(--pri2)}.rf .clr{align-self:flex-end}
+.note{color:var(--mute);font-size:11.5px;margin-top:5px}.warn{color:var(--wn);font-weight:600}
 .busy{opacity:.5;pointer-events:none}
-.empty{padding:40px 20px;text-align:center;color:var(--mute)}
-.doc{padding:16px 20px;max-height:calc(100vh - 290px);overflow:auto;line-height:1.6}
-.doc h4{margin:18px 0 6px;font-size:13px}.doc h4:first-child{margin-top:0}
-.doc table{margin:4px 0 10px;white-space:normal}.doc td,.doc th{white-space:normal;vertical-align:top}
-.doc ul{margin:4px 0 8px;padding-left:20px}.doc code{background:var(--chip);padding:1px 5px;border-radius:4px;font-size:12px}
+.empty{padding:48px 20px;text-align:center;color:var(--mute)}
+.doc{padding:18px 22px;max-height:calc(100vh - 300px);overflow:auto;line-height:1.65}
+.doc h4{margin:22px 0 8px;font-size:13px;padding-left:9px;border-left:3px solid var(--pri);line-height:1.3}.doc h4:first-child{margin-top:0}
+.doc table{margin:6px 0 12px;white-space:normal;border:1px solid var(--line);border-radius:var(--r2);overflow:hidden}.doc td,.doc th{white-space:normal;vertical-align:top}
+.doc tr:last-child td{border-bottom:0}
+.doc ul{margin:4px 0 10px;padding-left:20px}.doc code{background:var(--chip);padding:1px 6px;border-radius:5px;font-size:12px}
+tr.gx td{cursor:pointer}tr.gx td:first-child::before{content:"▸";display:inline-block;width:14px;color:var(--mute);transition:transform .15s}
+tr.gx.open td{background:var(--pri2)}tr.gx.open td:first-child::before{content:"▾";color:var(--pri)}
+tr.gsub>td{padding:0 0 0 24px;background:#fbfcff !important;cursor:default}
+tr.gsub table{margin:6px 0 10px;border:1px solid var(--line);border-radius:var(--r2);width:auto;min-width:70%}
+tr.gsub th{position:static;cursor:default}
+table.geo tr.geoG{cursor:pointer}table.geo tr.geoG td{font-weight:600}table.geo tr.geoG.open td{background:var(--chip)}
+table.geo .car{display:inline-block;width:14px;color:var(--pri)}table.geo tr.geoS>td{padding:0 0 8px 22px;background:#fbfcfe}
+table.geo table.sub{font-size:11.5px;border-left:2px solid var(--pri)}table.geo table.sub th{position:static;cursor:default}
 </style></head><body>
 <div id="tip"></div>
 <header><h1 class="brand">__LOGO__<span>IST Engine</span></h1>
@@ -1251,9 +1280,13 @@ function analysisHTML(){
   const ph=[1,2,3].map(p=>{ const q=l=> p===1 ? l.q1 : p===3 ? (l.q3||0) : l.qty-l.q1-(l.q3||0), o=OUT_ALL.filter(l=>q(l)>0);
     return [`<span class="tag p${p}">${p===3?"Exhaust":PH[p]}</span>`, fmt(new Set(o.map(l=>l.r.st+"#"+l.sk)).size), fmt(sum(o.map(q)))]; });
   // geography for the current IST type
-  const gm=new Map(); ST.forEach(s=>{ const g = CU ? "CUSTOM" : groupKey(s); const a=gm.get(g)||{n:0,z:new Set(),single:false}; a.n++; a.z.add(s.zone); if(S.type==="city"&&s.cityN<2) a.single=true; gm.set(g,a); });
-  const geo=[...gm.entries()].sort((a,b)=>b[1].n-a[1].n).map(([g,a])=>[esc(g), [...a.z].join(", "), a.n,
-    a.single? "<span class='warn'>Ignored: single-store city</span>" : a.n<2 ? "<span class='warn'>Ignored: only 1 store</span>" : [...a.z].includes("UNMAPPED") ? "Considered (zone unmapped)" : "Considered"]);
+  const gm=new Map(); ST.forEach(s=>{ const g = CU ? "CUSTOM" : groupKey(s); const a=gm.get(g)||{n:0,z:new Set(),single:false,st:[]}; a.n++; a.z.add(s.zone); a.st.push(s); if(S.type==="city"&&s.cityN<2) a.single=true; gm.set(g,a); });
+  // click a group row to list its stores (state kept in GEO_OPEN across live re-renders)
+  const geoTbl = `<table class="geo"><thead><tr><th>Group</th><th>Zone</th><th class="n">Stores</th><th>Status</th></tr></thead><tbody>${[...gm.entries()].sort((a,b)=>b[1].n-a[1].n).map(([g,a])=>{ const op=GEO_OPEN.has(g);
+    const stat = a.single? "<span class='warn'>Ignored: single-store city</span>" : a.n<2 ? "<span class='warn'>Ignored: only 1 store</span>" : [...a.z].includes("UNMAPPED") ? "Considered (zone unmapped)" : "Considered";
+    const sub = a.st.slice().sort((x,y)=>x.bc-y.bc).map(s=>`<tr><td>${esc(s.bc)}</td><td>${esc(s.name)}</td><td>${esc(s.city)}</td><td>${esc(s.clu)}</td><td>${esc(s.zone)}</td><td>${esc(s.type)}</td><td class="n">${s.fill>=0?fmt(Math.round(s.fill))+"%":"–"}</td></tr>`).join("");
+    return `<tr class="geoG${op?" open":""}" data-g="${esc(g)}"><td><span class="car">${op?"▾":"▸"}</span>${esc(g)}</td><td>${esc([...a.z].join(", "))}</td><td class="n">${a.n}</td><td>${stat}</td></tr>`
+      + `<tr class="geoS"${op?"":" hidden"}><td colspan="4"><table class="sub"><thead><tr><th>Branch code</th><th>Store</th><th>City</th><th>Cluster</th><th>Zone</th><th>Type</th><th class="n">Fill</th></tr></thead><tbody>${sub}</tbody></table></td></tr>`; }).join("")}</tbody></table>`;
   const src=[0,0,0,0]; R.forEach(r=> src[r.isrc+1]++);
   return `<h4>Scenario funnel (current settings)</h4>
   <p class="note">Columns "Meet condition" to "In final plan" count <b>donor store-styles</b> (one style in one donor store); each keeps only what passed the previous column. "Donor stores" and "Receiver stores" count distinct stores, and "Units" is the total units in the final plan.</p>
@@ -1292,7 +1325,7 @@ function analysisHTML(){
     const rows=[...m.entries()].sort((a,b)=>a[1].lv-b[1].lv||b[1].q-a[1].q).map(([k,a])=>{ const [pt,ss]=k.split("|"); return [pt,ss,LEVEL[a.lv],fmt(a.pairs.size),fmt(a.q)]; });
     return rows.length ? stbl(["Types","State","Level","Store pairs","Units"],rows,3) : "<p class='note'>No transfers.</p>"; })()}
   <h4>Geography (${CU?"Custom":({city:"Within City",cluster:"Within Cluster",inter:"Inter Cluster"})[S.type]})</h4>
-  <div class="tbl" style="max-height:320px">${stbl(["Group","Zone","Stores","Status"],geo,2)}</div>
+  <p class="note">Click a group to see its stores; click again to collapse.</p><div class="tbl" style="max-height:420px">${geoTbl}</div>
   <h4>Formulas</h4>
   ${stbl(["Term","Formula"],[
     ["Cut (regular)","NOT ( at least 3 of S/M/L/XL in stock AND at least 4 of XS–XXL in stock ). Stock = shelf + JIT."],
@@ -1318,6 +1351,9 @@ function analysisHTML(){
     ["Group top store","Rank 1 in the group for the style by STR, then L30 sales, then ROS, then stock."]],1)}`;
 }
 
+const GEO_OPEN = new Set();
+document.addEventListener("click", e=>{ const tr=e.target.closest("tr.geoG"); if(!tr) return; const g=tr.dataset.g, op=!GEO_OPEN.has(g);
+  op ? GEO_OPEN.add(g) : GEO_OPEN.delete(g); tr.classList.toggle("open",op); tr.querySelector(".car").textContent=op?"▾":"▸"; tr.nextElementSibling.hidden=!op; });
 // ---------- downloads ----------
 function csv(rows,cols){ const e=v=>{ v=String(v??""); return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; };
   return [cols.map(c=>c[1]).join(","), ...rows.map(r=>cols.map(c=>e(r[c[0]])).join(","))].join("\n"); }
@@ -1337,20 +1373,46 @@ buildControls(); recompute(true);
 </script></body></html>"""
 
 # ---- branding: favicon + Snitch logo from assets/ next to this script (embedded, so the Worker needs no change)
-def _asset(stem, exts):
-    base = os.path.join(os.path.dirname(os.path.abspath(globals().get("__file__", "ist_engine.py"))), "assets")
-    mime = {".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".jpg": "image/jpeg", ".webp": "image/webp"}
-    for e in exts:
-        p = os.path.join(base, stem + e)
-        if os.path.exists(p):
+def _asset(stem, exts, trim=False):
+    here = os.path.dirname(os.path.abspath(globals().get("__file__", "ist_engine.py")))
+    mime = {".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    for folder in ("assets", "assests"):          # "assests" = common typo, accepted with a warning
+        for e in exts:
+            p = os.path.join(here, folder, stem + e)
+            if not os.path.exists(p):
+                continue
+            if folder != "assets":
+                print("  WARNING: found %s in '%s/' - rename the folder to 'assets/'" % (stem + e, folder))
             with open(p, "rb") as fh:
-                return "data:%s;base64,%s" % (mime[e], base64.b64encode(fh.read()).decode())
+                raw = fh.read()
+            if trim and e != ".svg":
+                raw, e = _trim_logo(raw, e)
+            return "data:%s;base64,%s" % (mime[e], base64.b64encode(raw).decode())
     return None
-_fav, _logo = _asset("favicon", [".png", ".ico", ".svg"]), _asset("snitch-logo", [".png", ".svg", ".webp", ".jpg"])
+
+def _trim_logo(raw, ext):
+    # crop to the wordmark: drop the plain background border (colour of the corner pixel), keep a small pad
+    try:
+        from PIL import Image, ImageChops
+        im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        bg = Image.new("RGBA", im.size, im.getpixel((0, 0)))
+        diff = ImageChops.difference(im, bg).convert("L").point(lambda v: 255 if v > 40 else 0)
+        box = diff.getbbox()
+        if not box:
+            return raw, ext
+        pad = max(2, (box[3] - box[1]) // 8)
+        box = (max(0, box[0] - pad), max(0, box[1] - pad), min(im.width, box[2] + pad), min(im.height, box[3] + pad))
+        out = io.BytesIO(); im.crop(box).save(out, "PNG")
+        print("  logo trimmed %dx%d -> %dx%d" % (im.width, im.height, box[2] - box[0], box[3] - box[1]))
+        return out.getvalue(), ".png"
+    except Exception as ex:
+        print("  logo trim skipped (%s) - using the image as is" % ex)
+        return raw, ext
+_fav, _logo = _asset("favicon", [".png", ".ico", ".svg"]), _asset("snitch-logo", [".png", ".svg", ".webp", ".jpg", ".jpeg"], trim=True)
 print("  branding: favicon %s | logo %s" % ("embedded" if _fav else "missing (assets/favicon.png)",
                                             "embedded" if _logo else "missing (assets/snitch-logo.png) -> text wordmark"))
 HTML = (HTML.replace("__FAVICON__", '<link rel="icon" href="%s">' % _fav if _fav else "")
-            .replace("__LOGO__", '<img src="%s" alt="Snitch">' % _logo if _logo else '<span class="wm">SNITCH</span>'))
+            .replace("__LOGO__", '<img src="%s" alt="Snitch"><i class="bar"></i>' % _logo if _logo else '<span class="wm">SNITCH</span><i class="bar"></i>'))
 html_out = HTML.replace("__DATA__", data_json.replace("</", "<\\/"))
 with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
     f.write(html_out)
