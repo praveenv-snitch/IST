@@ -487,7 +487,7 @@ input.full,textarea.full{width:100%;margin-top:5px}textarea.full{resize:vertical
 .msh a{font-size:11px;color:var(--pri);cursor:pointer;font-weight:600;margin-left:8px}.msh a:hover{text-decoration:underline}
 .sub2{font-size:10.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.07em;margin:12px 0 3px;font-weight:700}
 .tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);white-space:nowrap}
-.s1{background:#fdecee;color:#a3132b}.s2{background:#fff3e2;color:#9a4f00}.s3{background:#e5f6ee;color:#0b6b46}.s4{background:#e9efff;color:#1d3fae}.s5{background:#f3eaff;color:#6b21a8}
+.s1{background:#fdecee;color:#a3132b}.s2{background:#fff3e2;color:#9a4f00}.s3{background:#e5f6ee;color:#0b6b46}.s4{background:#e9efff;color:#1d3fae}.s5{background:#f3eaff;color:#6b21a8}.s6{background:#fde8f4;color:#9d174d}
 .p1{background:#fff4ea;color:#9a3412}.p2{background:#e6f8fb;color:#145e73}.p3{background:#eef1f6;color:#334155}
 [data-tip]{cursor:help}[data-tip] .i{color:#98a2b3;font-size:11px;margin-left:4px}
 #tip{position:fixed;z-index:50;max-width:320px;background:#101828;color:#f9fafb;padding:9px 11px;border-radius:9px;font-size:12px;line-height:1.5;pointer-events:none;display:none;box-shadow:var(--sh2)}
@@ -560,13 +560,14 @@ const D = __DATA__;
 const SZ = ["XS","S","M","L","XL","XXL","3XL","4XL","5XL","6XL"];
 const NUMSZ = ["28","30","32","34","36","38"];
 const SET1 = [1,2,3,3,2,1,0,0,0,0], SETP = [0,0,0,0,0,0,1,1,1,1];   // 1 set = ratio 1:2:3:3:2:1 | plus: 1 each 3XL-6XL
-const SCN = {1:"NRC cut consolidation",2:"Dead full set",3:"Cut size to active seller",4:"NRC active seller rebalance",5:"Custom (forced)"};
+const SCN = {1:"NRC cut consolidation",2:"Dead full set",3:"Cut size to active seller",4:"NRC active seller rebalance",5:"Custom (forced)",6:"Exclude-list pull-out"};
 const SCN_TIP = {
   1:"Broken size set, not selling, and the warehouse can't refill it (NRC). Its sizes go to stores where they complete a broken set.",
   2:"Complete size set that hasn't sold for a long time. The set is moved to a store that sells the style.",
   3:"Broken size set, not selling, but the warehouse CAN refill it. The leftover sizes go to stores that sell the style.",
   4:"Broken + NRC but still selling in several stores of the group. The weaker half (by stock) sends sizes to the stronger half so they become full.",
-  5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped."};
+  5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped.",
+  6:"The style is on EXCLUDE_LIST for this store but it still holds shelf stock. All of it is sent to other stores of the group, even if it is selling. Sales, inward-age and top-store rules are skipped."};
 const PH = {1:"Fill cut",2:"Strengthen",3:"Fill cut + Strengthen"};
 const phOf = l=> l.q1===l.qty ? 1 : l.q1===0 ? 2 : 3;      // a merged row can hold both phases
 // label of a (merged) row: which parts it holds - Fill cut (q1), Strengthen (rest), Exhaust (q3)
@@ -644,6 +645,7 @@ const mkState = page=>({
   alloc:{n:3, strengthen:true, fillMax:115, catMax:100, depth:2},   // depth = strengthen cap, x ideal set
   exhaust:"off",                                            // off | push | aon
   useExcl:true,                                             // respect EXCLUDE_LIST for receivers
+  dnrExcl:true,                                             // EXCLUDE_LIST stock in a store is pulled out (S6)
   ptypes:new Set([...PAIRS,"UNKNOWN"]),                     // allowed store-type pairs (all by default)
   caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, laneMax:{on:false,v:200}, laneRows:{on:false,v:2}, styleMin:{on:false,v:3},
         lineMin:{on:false,v:1}, lineMax:{on:false,v:10}, skuMax:{on:false,v:20}, rcvMaxUnits:{on:false,v:300}},
@@ -745,11 +747,13 @@ function run(){
 
       // donors per scenario (each donor gets one scenario)
       const jobs = [];
+      const pull = d=> S.dnrExcl && isExcl(d.st, p.sk) && dnrStOk(ST[d.st]) && d.shelf>0;   // S6: listed here -> send it all out
+      for(const d of p.rows) if(pull(d)){ ["cond","flt","shelf","inw","ok"].forEach(x=>fi("6_"+x)); jobs.push({scn:6,d,pool:qualified}); }
       if(forced){
-        for(const d of p.rows) if(d.shelf>0 && dnrBase(d)){ fi("5_ok"); jobs.push({scn:5,d,pool:qualified}); }
+        for(const d of p.rows) if(!pull(d) && d.shelf>0 && dnrBase(d)){ fi("5_ok"); jobs.push({scn:5,d,pool:qualified}); }
       } else {
         for(const d of p.rows){
-          if(d.blank) continue;
+          if(d.blank || pull(d)) continue;
           const s = S.scen[1] && d.cut && d.nrc && noSale(d,S.win) ? 1
                   : S.scen[2] && !d.cut && noSale(d,S.win2) ? 2
                   : S.scen[3] && d.cut && !d.nrc && noSale(d,S.win) ? 3 : 0;
@@ -766,7 +770,7 @@ function run(){
             .sort((a,b)=> b.avail-a.avail || b.l30-a.l30 || ST[a.st].name.localeCompare(ST[b.st].name));
           if(pool4.length>=2){
             const half = Math.ceil(pool4.length*0.5), rc4 = pool4.slice(0,half).filter(rcvBase);
-            pool4.slice(half).forEach(d=>{ fi("4_cond"); if(dnrBase(d)){ fi("4_flt"); if(d.shelf>0){ fi("4_shelf"); fi("4_inw"); fi("4_ok"); jobs.push({scn:4,d,pool:rc4}); } } });
+            pool4.slice(half).filter(d=>!pull(d)).forEach(d=>{ fi("4_cond"); if(dnrBase(d)){ fi("4_flt"); if(d.shelf>0){ fi("4_shelf"); fi("4_inw"); fi("4_ok"); jobs.push({scn:4,d,pool:rc4}); } } });
           }
         }
       }
@@ -829,7 +833,7 @@ function run(){
         }
       }
       // Exhaust - push leftovers out: remaining set-size units go unit by unit, round-robin, to the donor's ranked receivers
-      if(S.exhaust==="push") for(const j of jobs){
+      for(const j of jobs){ if(S.exhaust!=="push" && j.scn!==6) continue;      // S6 (exclude-list) stock is always pushed out
         const rcv = j.used.filter(r=> !blk.lane.has(j.d.st+"|"+r.st) && !blk.style.has(j.d.st+"|"+r.st+"|"+p.sk));
         if(!rcv.length) continue;
         for(let i=0;i<10;i++) if(SET[i]){
@@ -1004,14 +1008,15 @@ function buildControls(){
     ${triRow("nrc","Donor is NRC","NRC = broken set the warehouse can't refill.")}
     ${triRow("dnrDisp","SKU is currently on display","Yes = donor has the style on display (any size in FRONT_OFFICE, LOCATION_WISE_INV_NEW); No = not on display (back of house only). Live snapshot, not historical.")}
     <div class="row" ${tipA(exhTip())}><span>Exhaust donor style<span class="i">ⓘ</span></span><select id="exhaust">
-      ${Object.entries(EXH).map(([v,l])=>`<option value="${v}" title="${esc(EXH_TIP[v])}" ${S.exhaust===v?"selected":""}>${l}</option>`).join("")}</select></div>`, false);
+      ${Object.entries(EXH).map(([v,l])=>`<option value="${v}" title="${esc(EXH_TIP[v])}" ${S.exhaust===v?"selected":""}>${l}</option>`).join("")}</select></div>
+    <label class="ck" ${tipA("EXCLUDE_LIST (store × style): if a store still holds a style listed for it, all its shelf stock of that style is sent out (scenario S6), even if it is selling.")}><input type="checkbox" id="dnrExcl" ${S.dnrExcl?"checked":""}> Pull out exclude-list stock (donors)<span class="i">ⓘ</span></label>`, false);
   const rcvCard = card("rcv","Receiver rules",`
     ${triRow("rcvCut","Receiver is cut","Yes = only send to broken-set stores; No = only to full-set stores.")}
     ${triRow("rcvFull","Receiver becomes full size","Keep only lines where the receiver ends with a full size set (Yes) or still broken (No). Same as the result filter above the table.")}
     <label class="ck" ${tipA("Receiver's sell-through (L30 sales / opening stock) must beat the group's for this style.")}><input type="checkbox" id="rcvStr" ${S.rcvStrRule?"checked":""}> Receiver STR &gt; group STR<span class="i">ⓘ</span></label>
     <label class="ck" ${tipA("Receiver must have sold the style in the last 30 days.")}><input type="checkbox" id="rcvSales" ${S.rcvNeedSales?"checked":""}> Receiver has L30 sales<span class="i">ⓘ</span></label>
     <label class="ck" ${tipA("S3 only: send only to stores that already hold a full size set.")}><input type="checkbox" id="s3Full" ${S.s3Full?"checked":""}> S3: receiver must already be full<span class="i">ⓘ</span></label>
-    <label class="ck" ${tipA("EXCLUDE_LIST (store × style, refreshed daily): never send a listed style to that store. Donating is not affected.")}><input type="checkbox" id="useExcl" ${S.useExcl?"checked":""}> Respect exclude list (receivers)<span class="i">ⓘ</span></label>`, false);
+    <label class="ck" ${tipA("EXCLUDE_LIST (store × style, refreshed daily): never send a listed style to that store.")}><input type="checkbox" id="useExcl" ${S.useExcl?"checked":""}> Respect exclude list (receivers)<span class="i">ⓘ</span></label>`, false);
   const allocCard = card("alloc","Allocation (how units are split)",`
     ${CU?"":`<div class="row" ${tipA("Maximum stores one donor sends a style to. Ranked by 1) missing sizes the donor can fill, 2) size ROS of those sizes, 3) distance; tie: style STR.")}><span>Receivers per donor<span class="i">ⓘ</span></span>
       <div class="seg" id="nRcv" style="width:170px">${[1,2,3,4,5].map(n=>`<button data-v="${n}" class="${A.n===n?"on":""}">${n}</button>`).join("")}</div></div>`}
@@ -1101,6 +1106,7 @@ function wire(){
   on("rcvSales","onchange",e=>{S.rcvNeedSales=e.target.checked; recompute();});
   on("s3Full","onchange",e=>{S.s3Full=e.target.checked; recompute();});
   on("useExcl","onchange",e=>{S.useExcl=e.target.checked; recompute();});
+  on("dnrExcl","onchange",e=>{S.dnrExcl=e.target.checked; recompute();});
   on("strengthen","onchange",e=>{S.alloc.strengthen=e.target.checked; recompute();});
   on("depth","onchange",e=>{ S.alloc.depth=Math.max(0, parseFloat(e.target.value)||0); recompute(); });
   on("exhaust","onchange",e=>{ S.exhaust=e.target.value; e.target.closest("[data-tip]").dataset.tip=exhTip(); recompute(); });
@@ -1220,6 +1226,7 @@ function logicHTML(){
      tri(S.f.dnrCut,"Only donors with a broken set.","Only donors with a full set."), tri(S.f.nrc,"Only NRC donors.","Only non-NRC donors."),
      tri(S.f.dnrDisp,"Only donors that have the style on display right now (front office, live data).","Only donors that don't have the style on display right now (live data)."),
      !CU && (S.geo.dnrCity||S.geo.dnrClu||S.geo.dnrSt) ? "Donors are limited to the cities / clusters / stores ticked in Donor geography." : null ].filter(Boolean);
+  if(S.dnrExcl) dn.unshift(`<span class="tag s6">S6</span> A store holding a style that is on its EXCLUDE_LIST sends <b>all</b> its shelf stock of that style to other stores, even if it is selling (sales, inward-age and top-store rules skipped).`);
   const rc = [ forced ? "Any picked receiver (sales and STR rules are skipped)." : null,
      !forced && S.rcvNeedSales ? "Receiver must have sold the style in the last 30 days." : null,
      !forced && S.rcvStrRule ? "Receiver's sell-through must be higher than the group's for that style." : null,
@@ -1270,10 +1277,10 @@ function complianceHTML(open){
 function analysisHTML(){
   const st=OUT_ALL.stats||{fun:{}}, F=st.fun, CU=S.page==="custom";
   const by=n=> OUT_ALL.filter(l=>l.scn===n);
-  const scs = CU && S.custom.skus ? [5] : [1,2,3,4];
+  const scs = (CU && S.custom.skus ? [5] : [1,2,3,4]).concat(S.dnrExcl?[6]:[]);
   const funnel = scs.map(n=>{ const o=by(n);
     return [`<span class="tag s${n}">S${n}</span> ${SCN[n]}`, fmt(F[n+"_cond"]??F[n+"_ok"]??0), fmt(F[n+"_flt"]??F[n+"_ok"]??0), fmt(F[n+"_shelf"]??F[n+"_ok"]??0),
-      fmt(F[n+"_inw"]??F[n+"_ok"]??0), n===4||n===5?"n/a":fmt(F[n+"_ok"]??0), fmt(new Set(o.map(l=>l.d.st+"#"+l.sk)).size),
+      fmt(F[n+"_inw"]??F[n+"_ok"]??0), n===4||n>=5?"n/a":fmt(F[n+"_ok"]??0), fmt(new Set(o.map(l=>l.d.st+"#"+l.sk)).size),
       fmt(new Set(o.map(l=>l.d.st)).size), fmt(new Set(o.map(l=>l.r.st)).size), fmt(sum(o.map(l=>l.qty)))]; });
   const rk=new Map(); OUT_ALL.forEach(l=>{ const k=l.r.st+"#"+l.sk; const a=rk.get(k)||{cut:l.wasCut,full:false,ph2:false}; a.full=a.full||l.full; a.ph2=a.ph2||l.qty-l.q1-(l.q3||0)>0; rk.set(k,a); });
   const vals=[...rk.values()], cutRcv=vals.filter(a=>a.cut), nowFull=cutRcv.filter(a=>a.full).length;
