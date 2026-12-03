@@ -487,7 +487,7 @@ input.full,textarea.full{width:100%;margin-top:5px}textarea.full{resize:vertical
 .msh a{font-size:11px;color:var(--pri);cursor:pointer;font-weight:600;margin-left:8px}.msh a:hover{text-decoration:underline}
 .sub2{font-size:10.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.07em;margin:12px 0 3px;font-weight:700}
 .tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--chip);white-space:nowrap}
-.s1{background:#fdecee;color:#a3132b}.s2{background:#fff3e2;color:#9a4f00}.s3{background:#e5f6ee;color:#0b6b46}.s4{background:#e9efff;color:#1d3fae}.s5{background:#f3eaff;color:#6b21a8}
+.s1{background:#fdecee;color:#a3132b}.s2{background:#fff3e2;color:#9a4f00}.s3{background:#e5f6ee;color:#0b6b46}.s4{background:#e9efff;color:#1d3fae}.s5{background:#f3eaff;color:#6b21a8}.s6{background:#e6f7f9;color:#0e6370}
 .p1{background:#fff4ea;color:#9a3412}.p2{background:#e6f8fb;color:#145e73}.p3{background:#eef1f6;color:#334155}
 [data-tip]{cursor:help}[data-tip] .i{color:#98a2b3;font-size:11px;margin-left:4px}
 #tip{position:fixed;z-index:50;max-width:320px;background:#101828;color:#f9fafb;padding:9px 11px;border-radius:9px;font-size:12px;line-height:1.5;pointer-events:none;display:none;box-shadow:var(--sh2)}
@@ -531,6 +531,7 @@ tr.gsub th{position:static;cursor:default}
 table.geo tr.geoG{cursor:pointer}table.geo tr.geoG td{font-weight:600}table.geo tr.geoG.open td{background:var(--chip)}
 table.geo .car{display:inline-block;width:14px;color:var(--pri)}table.geo tr.geoS>td{padding:0 0 8px 22px;background:#fbfcfe}
 table.geo table.sub{font-size:11.5px;border-left:2px solid var(--pri)}table.geo table.sub th{position:static;cursor:default}
+.colsw{padding:10px 14px;border-left:3px solid #0e9aa7}.colsw .ck{padding:0}.colsw .row{margin-top:6px}
 </style></head><body>
 <div id="tip"></div>
 <header><h1 class="brand">__LOGO__<span>IST Engine</span></h1>
@@ -560,13 +561,14 @@ const D = __DATA__;
 const SZ = ["XS","S","M","L","XL","XXL","3XL","4XL","5XL","6XL"];
 const NUMSZ = ["28","30","32","34","36","38"];
 const SET1 = [1,2,3,3,2,1,0,0,0,0], SETP = [0,0,0,0,0,0,1,1,1,1];   // 1 set = ratio 1:2:3:3:2:1 | plus: 1 each 3XL-6XL
-const SCN = {1:"NRC cut consolidation",2:"Dead full set",3:"Cut size to active seller",4:"NRC active seller rebalance",5:"Custom (forced)"};
+const SCN = {1:"NRC cut consolidation",2:"Dead full set",3:"Cut size to active seller",4:"NRC active seller rebalance",5:"Custom (forced)",6:"Colour family"};
 const SCN_TIP = {
   1:"Broken size set, not selling, and the warehouse can't refill it (NRC). Its sizes go to stores where they complete a broken set.",
   2:"Complete size set that hasn't sold for a long time. The set is moved to a store that sells the style.",
   3:"Broken size set, not selling, but the warehouse CAN refill it. The leftover sizes go to stores that sell the style.",
   4:"Broken + NRC but still selling in several stores of the group. The weaker half (by stock) sends sizes to the stronger half so they become full.",
-  5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped."};
+  5:"Custom IST with SKUs entered: every picked donor sends those SKUs to the picked receivers; scenario rules are skipped.",
+  6:"Colour family: a store that sells the SKU family (any colour, last 30 days) but lacks this colour, or has a broken set of it, gets the colour up to 1 full set from a store in the group that holds it."};
 const PH = {1:"Fill cut",2:"Strengthen",3:"Fill cut + Strengthen"};
 const phOf = l=> l.q1===l.qty ? 1 : l.q1===0 ? 2 : 3;      // a merged row can hold both phases
 // label of a (merged) row: which parts it holds - Fill cut (q1), Strengthen (rest), Exhaust (q3)
@@ -616,6 +618,9 @@ function xferDoc(d,r){                                           // compliance t
   return "Store type unknown - check manually";
 }
 const SK = D.skus.map(s=>({code:s[0],cat:s[1],plus:s[2],num:s[3],wh:[s[4],s[5],s[6],s[7]]}));
+// colour family = SKU code without its last "-xx" part (4SFS0035-01 -> 4SFS0035)
+const FAMS = new Map(); SK.forEach((k,i)=>{ k.fam = k.code.replace(/-[^-]+$/,""); (FAMS.get(k.fam)||FAMS.set(k.fam,[]).get(k.fam)).push(i); });
+SK.forEach(k=> k.multi = FAMS.get(k.fam).length > 1);
 // rows: [store, sku, u0..u9, l30, l90, ros*1000, strNum, strDen, inwDays, shelf, lastSaleDays, inwSrc, sizeSales30, onDisplay]
 const R = D.rows.map(r=>({st:r[0],sk:r[1],u:r.slice(2,12),l30:r[12],l90:r[13],ros:r[14]/1000,
   sn:r[15],sd:r[16],str:r[16]>0?r[15]/r[16]:0,inw:r[17],p:r[18]||r.slice(2,12),lsd:r[19]??-1,isrc:r[20]??-1,zs:r[21]||null,disp:r[22]===1}));
@@ -631,6 +636,9 @@ const catFill = (st,cat)=> CF[st] && CF[st][cat]!=null ? CF[st][cat] : -1;
 // EXCLUDE_LIST: style must not be sent to that store
 const EXCL = new Set(); (D.excl||[]).forEach(([s,ks])=> ks.forEach(k=> EXCL.add(s*100000+k)));
 const isExcl = (st,sk)=> EXCL.has(st*100000+sk);
+const FAML = new Map();       // store|family -> L30 units over all colours of the family
+R.forEach(r=>{ if(r.l30>0){ const k=r.st+"|"+SK[r.sk].fam; FAML.set(k,(FAML.get(k)||0)+r.l30); } });
+const famL = (st,sk)=> FAML.get(st+"|"+SK[sk].fam)||0;
 
 // ---------- state (one per page) ----------
 const mkState = page=>({
@@ -644,6 +652,7 @@ const mkState = page=>({
   alloc:{n:3, strengthen:true, fillMax:115, catMax:100, depth:2},   // depth = strengthen cap, x ideal set
   exhaust:"off",                                            // off | push | aon
   useExcl:true,                                             // respect EXCLUDE_LIST for receivers
+  colour:{on:false, donors:"idle"},                         // colour-family completion (S6): idle | extra
   dnrExcl:true,                                             // respect EXCLUDE_LIST for donors (listed styles never donate)
   ptypes:new Set([...PAIRS,"UNKNOWN"]),                     // allowed store-type pairs (all by default)
   caps:{maxDnr:{on:false,v:5}, laneMin:{on:false,v:15}, laneMax:{on:false,v:200}, laneRows:{on:false,v:2}, styleMin:{on:false,v:3},
@@ -689,7 +698,7 @@ function run(){
   if(CU && !csReady()) return empty();
 
   // 1) pool rows by (group, sku)
-  const pools = new Map();
+  const pools = new Map(), GS = new Map(), COL = S.colour.on && !forced;   // GS: group -> stores
   for(const r of R){
     const sk = SK[r.sk], st = ST[r.st];
     if(!S.cats.has(sk.cat)) continue;
@@ -699,7 +708,12 @@ function run(){
     else if(S.type==="city" && st.cityN < 2) continue;        // single-store cities have nobody to swap with
     const g = CU ? "CUSTOM" : groupKey(st), k = g + "#" + r.sk;
     let p = pools.get(k); if(!p){ p={g, sk:r.sk, rows:[]}; pools.set(k,p); }
-    p.rows.push(r);
+    p.rows.push(r); (GS.get(g)||GS.set(g,new Set()).get(g)).add(r.st);
+  }
+  // colour family: stores of the group that sell the family but don't stock this colour join as blank receivers
+  if(COL) for(const p of pools.values()){ if(!SK[p.sk].multi || !p.rows.some(r=> r.shelf>0)) continue;
+    const have = new Set(p.rows.map(r=>r.st));
+    GS.get(p.g).forEach(st=>{ if(!have.has(st) && famL(st,p.sk)>0) p.rows.push(Object.assign(blankRow(st,p.sk),{fam:true})); });
   }
   if(CU) for(const p of pools.values()){           // picked receivers that don't stock the SKU yet
     if(!p.rows.some(r=> cs.dnr.has(ST[r.st].bc) && r.shelf>0)) continue;
@@ -710,7 +724,7 @@ function run(){
   // 2) one full planning pass. blk = store pairs / pair-styles / pair-lines blocked by min rules of earlier passes.
   //    Max caps are enforced while giving, so units over a cap flow on to the next ranked receiver.
   const plan = blk=>{
-    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0, exclRcv:0, exclDnr:0, p2Store:new Set(), p2Cat:new Set(), exhOk:0, exhLeft:0, pushed:0};
+    const stats = {fun:{}, cutBefore:0, pools:0, poolsSmall:0, typeBlocked:0, exclRcv:0, exclDnr:0, colRcv:0, p2Store:new Set(), p2Cat:new Set(), exhOk:0, exhLeft:0, pushed:0};
     const leftKeys = [];          // donor|style that still hold set-size units after allocation
     const fi = k=> stats.fun[k]=(stats.fun[k]||0)+1;
     const lines = [];
@@ -743,7 +757,7 @@ function run(){
       if(S.useExcl) stats.exclRcv += p.rows.filter(r=> rcvStOk(ST[r.st]) && listed(r)).length;
       const rcvBase = r=> rcvStOk(ST[r.st]) && triOk(S.f.rcvCut, r.cut) && !listed(r);
       const qualified = forced ? p.rows.filter(rcvBase)
-        : p.rows.filter(r=> rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
+        : p.rows.filter(r=> !r.fam && rcvBase(r) && (!S.rcvNeedSales || r.l30>0) && (!S.rcvStrRule || r.str > netStr));
 
       // donors per scenario (each donor gets one scenario)
       const jobs = [];
@@ -771,13 +785,23 @@ function run(){
             pool4.slice(half).forEach(d=>{ fi("4_cond"); if(dnrBase(d)){ fi("4_flt"); if(d.shelf>0){ fi("4_shelf"); fi("4_inw"); fi("4_ok"); jobs.push({scn:4,d,pool:rc4}); } } });
           }
         }
+        // S6 colour family: receivers sell the family and lack this colour (or hold a broken set of it)
+        if(COL && sk.multi){
+          const rc6 = p.rows.filter(r=> (r.blank || r.cut) && famL(r.st,p.sk)>0 && rcvBase(r));
+          if(rc6.length){ stats.colRcv += rc6.filter(r=>r.blank).length;
+            const busy = new Set(jobs.map(j=>j.d));
+            for(const d of p.rows){ if(d.blank || busy.has(d)) continue;
+              const idle = noSale(d,S.win); if(!idle && S.colour.donors!=="extra") continue;
+              fi("6_cond"); if(!dnrBase(d)) continue; fi("6_flt"); if(!(d.shelf>0)) continue; fi("6_shelf"); if(!inwOk(d)) continue; fi("6_inw"); fi("6_ok");
+              jobs.push({scn:6, d, pool:rc6, keep:!idle}); } }
+        }
       }
       for(let x=jobs.length-1; x>=0; x--) if(blk.dnr.has(jobs[x].d.st+"|"+p.sk)) jobs.splice(x,1);   // all-or-nothing drops
       if(!jobs.length) continue;
       jobs.sort((a,b)=> a.scn-b.scn || b.d.shelf-a.d.shelf);
 
       // allocation
-      jobs.forEach(j=>{ j.left=j.d.p.slice(); j.used=[]; });
+      jobs.forEach(j=>{ j.left = j.keep ? j.d.p.map((v,i)=> Math.max(0, Math.min(v, j.d.u[i]-SET[i]))) : j.d.p.slice(); j.used=[]; });
       const give = (j,rc,i,q,ph)=>{
         const d=j.d.st, r=rc.st;
         if(blk.line.has(d+"|"+r+"|"+p.sk+"|"+i)) return 0;
@@ -793,7 +817,7 @@ function run(){
           for(let i=0;i<10;i++) if(SET[i] && j.left[i]>0 && (!fillMode || cur[i]<SET[i])) idx.push(i);
           return {r, n: fillMode?idx.length:0, s:sizeRos(r,idx), dd:dist(j.d,r)}; })
         .filter(x=> !fillMode || x.n>0)
-        .sort((a,b)=> b.n-a.n || b.s-a.s || a.dd-b.dd || b.r.str-a.r.str || b.r.l30-a.r.l30).map(x=>x.r);
+        .sort((a,b)=> b.n-a.n || (j.scn===6 ? famL(b.r.st,p.sk)-famL(a.r.st,p.sk) : 0) || b.s-a.s || a.dd-b.dd || b.r.str-a.r.str || b.r.l30-a.r.l30).map(x=>x.r);
       const other = (j,r)=>{ if(r===j.d || r.st===j.d.st) return false;
         if(!pairOk(ST[j.d.st], ST[r.st])){ stats.typeBlocked++; return false; }
         const k=j.d.st+"|"+r.st; return !blk.lane.has(k) && !blk.style.has(k+"|"+p.sk); };
@@ -807,7 +831,7 @@ function run(){
       //           the depth target (X x ideal set, rounded up) or the donor runs out. X <= 1 = no strengthening.
       const DT = depthTarget(SET, A.depth);
       if(A.strengthen && A.depth > 1) for(const j of jobs){
-        if(!sum(j.left)) continue;
+        if(!sum(j.left) || j.scn===6) continue;                            // colour family: 1 set only
         const ok = r=>{ if(!other(j,r) || isCutU(liveU(r),plus)) return false;
           if(forced) return true;                                          // custom forced SKUs skip the phase-2 gates
           if(!(r.l30>0)) return false;
@@ -831,7 +855,7 @@ function run(){
         }
       }
       // Exhaust - push leftovers out: remaining set-size units go unit by unit, round-robin, to the donor's ranked receivers
-      if(S.exhaust==="push") for(const j of jobs){
+      if(S.exhaust==="push") for(const j of jobs){ if(j.scn===6) continue;
         const rcv = j.used.filter(r=> !blk.lane.has(j.d.st+"|"+r.st) && !blk.style.has(j.d.st+"|"+r.st+"|"+p.sk));
         if(!rcv.length) continue;
         for(let i=0;i<10;i++) if(SET[i]){
@@ -839,7 +863,7 @@ function run(){
           while(j.left[i]>0 && idle < rcv.length){ const q = give(j, rcv[ri % rcv.length], i, 1, 3); stats.pushed += q; idle = q ? 0 : idle+1; ri++; }
         }
       }
-      for(const j of jobs) if(j.used.length){ const left = j.left.some((v,i)=> v>0 && SET[i]);
+      for(const j of jobs) if(j.used.length && j.scn!==6){ const left = j.left.some((v,i)=> v>0 && SET[i]);
         if(left){ stats.exhLeft++; leftKeys.push(j.d.st+"|"+p.sk); } else stats.exhOk++; }
     }
     // merge duplicate (donor, receiver, sku, size) lines: one upload row, q1 keeps the Fill-cut part
@@ -1047,7 +1071,11 @@ function buildControls(){
     ${msHead(side+"City","Cities")}${msBox("ms_"+side+"City", CITIES.map(c=>[c,c]), g[side+"City"])}
     ${msHead(side+"St","Stores")}${msBox("ms_"+side+"St", st, g[side+"St"], true)}`, false,
     "Pick clusters first: the city and store lists then only show what is inside them (and stores only those of the ticked cities). A store must match all three ticks.");
-  $("#ctl").innerHTML = (CU ? customCard() : typeCard) + ptCard + scenCard + allocCard + rcvCard + dnrCard + capCard + prodCard
+  const colCard = `<div class="cd colsw"><label class="ck" ${tipA("Besides completing size sets, give each store that sells a SKU family (any colour, last 30 days) the colours it is missing, from a store in the same group that holds them. Family = SKU code without the last -xx part (4SFS0035-01, -02, -03 ...). A missing colour gets 1 full set; a broken colour is topped up to a full set.")}><input type="checkbox" id="colOn" ${S.colour.on?"checked":""}> <b>Complete colour families</b> <span class="tag s6">S6</span><span class="i">ⓘ</span></label>
+    ${S.colour.on?`<div class="row" ${tipA("Non-selling only: a store gives a colour only if it hasn't sold it in the S1/S3 no-sale window. Also selling stores with extra: selling stores may give too, but keep 1 full size set of the colour.")}><span>Colour donors<span class="i">ⓘ</span></span><select id="colDnr">
+      <option value="idle" ${S.colour.donors==="idle"?"selected":""}>Non-selling only</option><option value="extra" ${S.colour.donors==="extra"?"selected":""}>Also selling stores with extra</option></select></div>`:""}
+    ${CU && S.custom.skus ? `<div class="note">Not used while SKUs are entered (forced plan).</div>`:""}</div>`;
+  $("#ctl").innerHTML = colCard + (CU ? customCard() : typeCard) + ptCard + scenCard + allocCard + rcvCard + dnrCard + capCard + prodCard
     + (CU ? "" : geoCard("dnr") + geoCard("rcv"))
     + `<button class="btn full" id="reset">Reset ${CU?"Custom IST":"Auto IST"}</button>`;
   wire();
@@ -1105,6 +1133,8 @@ function wire(){
   on("s3Full","onchange",e=>{S.s3Full=e.target.checked; recompute();});
   on("useExcl","onchange",e=>{S.useExcl=e.target.checked; recompute();});
   on("dnrExcl","onchange",e=>{S.dnrExcl=e.target.checked; recompute();});
+  on("colOn","onchange",e=>{ S.colour.on=e.target.checked; buildControls(); recompute(); });
+  on("colDnr","onchange",e=>{ S.colour.donors=e.target.value; recompute(); });
   on("strengthen","onchange",e=>{S.alloc.strengthen=e.target.checked; recompute();});
   on("depth","onchange",e=>{ S.alloc.depth=Math.max(0, parseFloat(e.target.value)||0); recompute(); });
   on("exhaust","onchange",e=>{ S.exhaust=e.target.value; e.target.closest("[data-tip]").dataset.tip=exhTip(); recompute(); });
@@ -1224,6 +1254,7 @@ function logicHTML(){
      tri(S.f.dnrCut,"Only donors with a broken set.","Only donors with a full set."), tri(S.f.nrc,"Only NRC donors.","Only non-NRC donors."),
      tri(S.f.dnrDisp,"Only donors that have the style on display right now (front office, live data).","Only donors that don't have the style on display right now (live data)."),
      !CU && (S.geo.dnrCity||S.geo.dnrClu||S.geo.dnrSt) ? "Donors are limited to the cities / clusters / stores ticked in Donor geography." : null ].filter(Boolean);
+  if(S.colour.on && !forced) dn.unshift(`<span class="tag s6">S6</span> <b>Colour family</b> (switched on): a store that sold any colour of a SKU family in the last 30 days but doesn't stock this colour, or holds a broken set of it, gets the colour from a store in the group that has it. Missing colour = 1 full set; broken colour = the units needed to make a full set. Donors: ${S.colour.donors==="extra"?"non-selling stores give all their shelf units; selling stores only what is above 1 full set":"only stores with no sale of the colour in the last <b>"+S.win+"</b> days"}. Receivers are ranked by family sales (last 30 days), then distance. No strengthen or exhaust push for S6. Done after S1–S4, so it uses donors those didn't.`);
   dn.push(S.dnrExcl ? "Styles on EXCLUDE_LIST for a store are never donated from that store." : "EXCLUDE_LIST is ignored for donors (switched off).");
   const rc = [ forced ? "Any picked receiver (sales and STR rules are skipped)." : null,
      !forced && S.rcvNeedSales ? "Receiver must have sold the style in the last 30 days." : null,
@@ -1275,10 +1306,10 @@ function complianceHTML(open){
 function analysisHTML(){
   const st=OUT_ALL.stats||{fun:{}}, F=st.fun, CU=S.page==="custom";
   const by=n=> OUT_ALL.filter(l=>l.scn===n);
-  const scs = CU && S.custom.skus ? [5] : [1,2,3,4];
+  const scs = CU && S.custom.skus ? [5] : [1,2,3,4].concat(S.colour.on?[6]:[]);
   const funnel = scs.map(n=>{ const o=by(n);
     return [`<span class="tag s${n}">S${n}</span> ${SCN[n]}`, fmt(F[n+"_cond"]??F[n+"_ok"]??0), fmt(F[n+"_flt"]??F[n+"_ok"]??0), fmt(F[n+"_shelf"]??F[n+"_ok"]??0),
-      fmt(F[n+"_inw"]??F[n+"_ok"]??0), n===4||n===5?"n/a":fmt(F[n+"_ok"]??0), fmt(new Set(o.map(l=>l.d.st+"#"+l.sk)).size),
+      fmt(F[n+"_inw"]??F[n+"_ok"]??0), n>=4?"n/a":fmt(F[n+"_ok"]??0), fmt(new Set(o.map(l=>l.d.st+"#"+l.sk)).size),
       fmt(new Set(o.map(l=>l.d.st)).size), fmt(new Set(o.map(l=>l.r.st)).size), fmt(sum(o.map(l=>l.qty)))]; });
   const rk=new Map(); OUT_ALL.forEach(l=>{ const k=l.r.st+"#"+l.sk; const a=rk.get(k)||{cut:l.wasCut,full:false,ph2:false}; a.full=a.full||l.full; a.ph2=a.ph2||l.qty-l.q1-(l.q3||0)>0; rk.set(k,a); });
   const vals=[...rk.values()], cutRcv=vals.filter(a=>a.cut), nowFull=cutRcv.filter(a=>a.full).length;
@@ -1302,6 +1333,8 @@ function analysisHTML(){
      ["…still broken after IST",fmt(cutRcv.length-nowFull)],["Full-set receivers strengthened",fmt(vals.filter(a=>!a.cut&&a.ph2).length)],
      ["Receiver store-SKUs skipped: on EXCLUDE_LIST",S.useExcl?fmt(st.exclRcv||0):"off"],
      ["Donor store-SKUs skipped: on EXCLUDE_LIST",S.dnrExcl?fmt(st.exclDnr||0):"off"],
+     ["Colour family: store-colours missing (store sells the family, a group store holds it)",S.colour.on?fmt(st.colRcv||0):"off"],
+     ["Colour family: of those, received the colour",S.colour.on?fmt(new Set(OUT_ALL.filter(l=>l.scn===6&&l.r.blank).map(l=>l.r.st+"#"+l.sk)).size):"off"],
      ["Phase 2 receivers skipped: store fill ≥ "+S.alloc.fillMax+"%",fmt(st.p2Store?.size||0)],
      ["Phase 2 receivers skipped: category fill ≥ "+S.alloc.catMax+"%",fmt(st.p2Cat?.size||0)],
      ["Donor styles fully moved out (set sizes)",fmt(st.exhOk||0)],["Donor styles still holding stock",fmt(Math.max(0,st.exhLeft||0))],
