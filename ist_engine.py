@@ -1067,10 +1067,10 @@ function buildControls(){
     ${capRow("rcvStyle","Max receivers per donor store × style","One style in one donor store goes to at most N receiver stores. The store-level limit is in Allocation.")}
     ${capRow("dnrStyle","Max donors per receiver store × style","One style in one receiver store comes from at most N donor stores. The store-level limit is in Allocation.")}
     <div class="sub2">Units &amp; rows</div>
-    ${capRow("styleMin","Min units per style per store pair","A style move between two stores below N units is blocked; stock is re-planned.")}
-    ${capRow("laneMin","Min units per store pair","Shipments below N units are blocked; stock is re-planned.")}
-    ${capRow("laneMax","Max units per store pair","Caps a shipment at N units; the rest goes to the next receiver.")}
-    ${capRow("laneRows","Min SKU-size rows per store pair","Shipments with fewer than N rows are blocked; stock is re-planned.")}
+    ${capRow("styleMin","Min units per style per donor → receiver","One style sent from a donor to a receiver needs at least N units, counted one way only (A → B and B → A are separate). Below that it is blocked and re-planned.")}
+    ${capRow("laneMin","Min units per donor → receiver","Total units one donor sends to one receiver must be at least N, counted one way only (A → B and B → A are separate). Below that the shipment is blocked and re-planned.")}
+    ${capRow("laneMax","Max units per donor → receiver","One donor sends at most N units to one receiver (one way); the rest goes to the next receiver.")}
+    ${capRow("laneRows","Min SKU-size rows per donor → receiver","One donor → receiver shipment (one way) needs at least N SKU-size rows; otherwise it is blocked and re-planned.")}
     ${capRow("lineMin","Min qty per SKU-size line","Size lines below N units are blocked (also stops 1-unit XS/XXL fills).")}
     ${capRow("lineMax","Max qty per SKU-size line","Caps each size line at N units.")}
     ${capRow("skuMax","Max qty per SKU per receiver","Caps all sizes of one style into one receiver.")}
@@ -1249,8 +1249,8 @@ function render(){
 function logicHTML(){
   const CU=S.page==="custom", cs=S.custom, A=S.alloc, on=[1,2,3,4,5].filter(n=>S.scen[n]);
   const tri=(m,y,n)=> m==="any"?null:(m==="yes"?y:n);
-  const caps=[["rcvStyle","one style of a donor store goes to at most %v receiver stores"],["dnrStyle","one style of a receiver store comes from at most %v donor stores"],["styleMin","a style move between two stores needs at least %v units"],
-    ["laneMin","a donor→receiver shipment needs at least %v units"],["laneMax","a donor→receiver shipment carries at most %v units"],
+  const caps=[["rcvStyle","one style of a donor store goes to at most %v receiver stores"],["dnrStyle","one style of a receiver store comes from at most %v donor stores"],["styleMin","one style from a donor to a receiver (one way) needs at least %v units"],
+    ["laneMin","a donor → receiver shipment (one way; A → B and B → A are separate) needs at least %v units"],["laneMax","a donor→receiver shipment carries at most %v units"],
     ["laneRows","a donor→receiver shipment needs at least %v SKU-size rows"],["lineMin","each size line needs at least %v units"],["lineMax","each size line is capped at %v units"],
     ["skuMax","a receiver gets at most %v units of one style"],["rcvMaxUnits","a receiver gets at most %v units in total"]]
     .filter(([k])=>S.caps[k].on).map(([k,t])=>t.replace("%v",S.caps[k].v));
